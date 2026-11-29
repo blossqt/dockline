@@ -39,6 +39,7 @@ user32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.GetForegroundWindow.restype = HWND
 user32.SetForegroundWindow.argtypes = [HWND]
+user32.SwitchToThisWindow.argtypes = [HWND, wintypes.BOOL]
 user32.BringWindowToTop.argtypes = [HWND]
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 user32.PostMessageW.argtypes = [HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -673,6 +674,8 @@ def activate(hwnd) -> None:
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
         user32.AttachThreadInput(mine, other, False)
+    if user32.GetForegroundWindow() != hwnd:
+        user32.SwitchToThisWindow(hwnd, True)
 
 
 def minimise(hwnd) -> None:

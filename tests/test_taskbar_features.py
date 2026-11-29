@@ -1553,6 +1553,53 @@ class AIUsageTests(Temp):
         self.assertEqual(costs.estimate(windows, now), {'session': 2.0, 'weekly': 4.0})
         self.assertEqual(costs.read_to[str(log)][0], log.stat().st_size - len('{"partial'))
 
+    def test_gemini_reply_cost_and_transcripts(self):
+        """Antigravity transcripts are priced per model (Gemini and Claude) and summed per window."""
+        import json
+        import time
+        from dockline import ai
+        usage = {'input_tokens': 1_000_000, 'cache_read_tokens': 1_000_000, 'output_tokens': 1_000_000}
+        self.assertAlmostEqual(ai.gemini_reply_cost('gemini-4-hydrogen-medium', usage), 1.50 + 0.075 + 7.50)
+        self.assertAlmostEqual(ai.gemini_reply_cost('gemini-4-carbon-high', usage), 4.0 + 0.20 + 20.0)
+        self.assertAlmostEqual(ai.gemini_reply_cost('claude-opus-4-6-thinking', usage), 5.0 + 0.50 + 25.0)
+        self.assertIsNone(ai.gemini_reply_cost('unknown-model', usage))
+
+        logs = self.folder / '.gemini' / 'antigravity' / 'brain' / 'c1' / '.system_generated' / 'logs'
+        logs.mkdir(parents=True)
+        cli_logs = self.folder / '.gemini' / 'antigravity-cli' / 'brain' / 'c2' / '.system_generated' / 'logs'
+        cli_logs.mkdir(parents=True)
+        now = time.time()
+
+        def step(idx, hours_ago, model, out):
+            return json.dumps({'step_index': idx, 'created_at': now - hours_ago * 3600,
+                               'model': model, 'input_tokens': 0, 'cache_read_tokens': 0,
+                               'output_tokens': out}) + '\n'
+
+        (logs / 'transcript.jsonl').write_text(
+            step(1, 1, 'gemini-4-hydrogen-medium', 100_000)
+            + step(1, 1, 'gemini-4-hydrogen-medium', 200_000)
+            + step(2, 30, 'gemini-4-carbon-high', 100_000)
+            + '{"step_index": 0, "type": "USER_INPUT"}\n',
+            'utf-8',
+        )
+        (cli_logs / 'transcript.jsonl').write_text(step(1, 0.5, 'claude-opus-4-6-thinking', 40_000), 'utf-8')
+        costs = ai.gemini_costs(self.folder)
+        windows = [{'key': 'session', 'resets_at': now + 3600}, {'key': 'weekly', 'resets_at': now + 86400}]
+        # 200k hydrogen out ($1.50) + 40k opus-4-6 out ($1.00) = $2.50 session; + 100k carbon out ($2.00) = $4.50 weekly
+        self.assertEqual(costs.estimate(windows, now), {'session': 2.5, 'weekly': 4.5})
+
+    def test_activate_falls_back_to_switch_to_this_window(self):
+        """When SetForegroundWindow cannot focus a window (e.g. UAC or elevated), SwitchToThisWindow runs."""
+        from unittest import mock
+        from dockline import win
+        switched = []
+        with mock.patch.object(win.user32, 'IsIconic', return_value=False), \
+                mock.patch.object(win.user32, 'SetForegroundWindow', return_value=0), \
+                mock.patch.object(win.user32, 'GetForegroundWindow', return_value=0), \
+                mock.patch.object(win.user32, 'SwitchToThisWindow', lambda h, alt: switched.append((h, alt))):
+            win.activate(12345)
+        self.assertEqual(switched, [(12345, True)])
+
     def test_usage_credits_and_cost_lines(self):
         from dockline import ai, widgets
         spend = ai.parse_claude_spend({'spend': {'used': {'amount_minor': 1234, 'currency': 'USD', 'exponent': 2},
@@ -1565,6 +1612,9 @@ class AIUsageTests(Temp):
         self.assertEqual(lines, ['Estimated API cost: $15.74 this session, $1,218.70 this week. '
                                  'Claude Code on this PC, at API prices.',
                                  'Usage credits: Off ($0.00 used this month)'])
+        agy = widgets._cost_lines({'estimate': {'session': 6.6068, 'weekly': 23.4735}, 'estimate_source': 'Antigravity'})
+        self.assertEqual(agy, ['Estimated API cost: $6.61 this session, $23.47 this week. '
+                               'Antigravity on this PC, at API prices.'])
         self.assertEqual(widgets._cost_lines({'spend': spend}), ['Usage credits: $12.34 of $50.00 used this month'])
         self.assertEqual(widgets._cost_lines({}), [])
 

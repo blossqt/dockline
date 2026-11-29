@@ -685,26 +685,27 @@ def claude_reply_cost(model: str, usage: dict) -> float | None:
     return scale * (plain * p_in + short * p_in * 1.25 + long_ * p_in * 2.0 + read * p_read + out * p_out) / 1e6
 
 
-class ClaudeCosts:
-    """Claude Code's replies on this PC from its transcripts (~/.claude/projects), each priced at the
-    API's rates: what the Claude plan's use would have cost through the API. A first look reads the
-    last COST_KEEP's files (seconds, on the poller's thread); later looks read only what was added.
-    A reply is written several times as it streams, so the last line of each message id counts."""
+class _TranscriptCosts:
+    """Shared incremental reader for local AI transcripts priced at API rates."""
 
-    def __init__(self, projects: Path):
-        self.projects = projects
+    def __init__(self):
         self.read_to: dict[str, tuple[int, float]] = {}     # path: (bytes read, mtime then)
-        self.replies: dict[str, tuple[float, float]] = {}   # message id: (time, dollars)
+        self.replies: dict[object, tuple[float, float]] = {}  # reply key: (time, dollars)
         self.lock = threading.Lock()
+
+    def _files(self) -> list[Path]:
+        return []
+
+    def _line_ok(self, line: bytes) -> bool:
+        return True
+
+    def _parse_entry(self, key: str, entry: dict, oldest: float):
+        return None
 
     def look(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
         oldest = now - COST_KEEP
-        try:
-            paths = list(self.projects.rglob('*.jsonl'))
-        except OSError:
-            return
-        for path in paths:
+        for path in self._files():
             try:
                 stat = path.stat()
             except OSError:
@@ -730,20 +731,16 @@ class ClaudeCosts:
                         end += len(line)
                         if number % 400 == 399:
                             time.sleep(0)             # Python's lock, to the window's thread now and then
-                        if b'"usage"' not in line or b'"assistant"' not in line:
+                        if not self._line_ok(line):
                             continue
                         try:
                             entry = json.loads(line)
                         except ValueError:
                             continue
-                        message = entry.get('message')
-                        if entry.get('type') != 'assistant' or not isinstance(message, dict) \
-                                or not message.get('id'):
-                            continue
-                        cost = claude_reply_cost(message.get('model'), message.get('usage'))
-                        at = parse_time(entry.get('timestamp'))
-                        if cost is not None and at is not None and at >= oldest:
-                            self.replies[message['id']] = (at, cost)
+                        parsed = self._parse_entry(key, entry, oldest)
+                        if parsed is not None:
+                            reply_id, at, cost = parsed
+                            self.replies[reply_id] = (at, cost)
             except OSError:
                 continue
             self.read_to[key] = (end, stat.st_mtime)
@@ -769,6 +766,36 @@ class ClaudeCosts:
             return found
 
 
+class ClaudeCosts(_TranscriptCosts):
+    """Claude Code's replies on this PC from its transcripts (~/.claude/projects), each priced at the
+    API's rates: what the Claude plan's use would have cost through the API. A first look reads the
+    last COST_KEEP's files (seconds, on the poller's thread); later looks read only what was added.
+    A reply is written several times as it streams, so the last line of each message id counts."""
+
+    def __init__(self, projects: Path):
+        super().__init__()
+        self.projects = projects
+
+    def _files(self) -> list[Path]:
+        try:
+            return list(self.projects.rglob('*.jsonl'))
+        except OSError:
+            return []
+
+    def _line_ok(self, line: bytes) -> bool:
+        return b'"usage"' in line and b'"assistant"' in line
+
+    def _parse_entry(self, key: str, entry: dict, oldest: float):
+        message = entry.get('message')
+        if entry.get('type') != 'assistant' or not isinstance(message, dict) or not message.get('id'):
+            return None
+        cost = claude_reply_cost(message.get('model'), message.get('usage'))
+        at = parse_time(entry.get('timestamp'))
+        if cost is not None and at is not None and at >= oldest:
+            return message['id'], at, cost
+        return None
+
+
 _claude_costs: dict[str, ClaudeCosts] = {}
 
 
@@ -778,6 +805,96 @@ def claude_costs(home: Path | None = None) -> ClaudeCosts:
     if key not in _claude_costs:
         _claude_costs[key] = ClaudeCosts(folder_)
     return _claude_costs[key]
+
+
+# Google's Gemini API prices per million tokens: (input, output, cache read). Longest prefix first.
+GEMINI_PRICES = (
+    ('gemini-4-carbon', (4.0, 20.0, 0.20)),
+    ('gemini-4-argon', (4.0, 20.0, 0.20)),
+    ('gemini-4-neon', (3.0, 15.0, 0.15)),
+    ('gemini-4-hydrogen', (1.50, 7.50, 0.075)),
+    ('gemini-3.8-flash', (1.50, 7.50, 0.15)),
+    ('gemini-3.7-flash', (0.75, 3.75, 0.075)),
+    ('gemini-3.5-flash-lite', (0.30, 2.50, 0.03)),
+    ('gemini-3.5-flash', (1.50, 9.00, 0.15)),
+    ('gemini-3.1-flash-lite', (0.25, 1.50, 0.025)),
+    ('gemini-3.1-pro', (2.0, 12.0, 0.20)),
+    ('gemini-3-pro', (2.0, 12.0, 0.20)),
+    ('gemini-3-flash', (0.50, 3.00, 0.05)),
+    ('gemini-2.5-pro', (1.25, 10.0, 0.125)),
+    ('gemini-2.5-flash-lite', (0.10, 0.40, 0.01)),
+    ('gemini-2.5-flash', (0.30, 2.50, 0.03)),
+)
+
+
+def gemini_reply_cost(model: str, usage: dict) -> float | None:
+    """What one Antigravity reply would cost at API prices, in dollars; None for an unknown model."""
+    model = (model or '').lower()
+    if not isinstance(usage, dict):
+        return None
+    if model.startswith('claude-'):
+        return claude_reply_cost(model, {
+            'input_tokens': usage.get('input_tokens'),
+            'output_tokens': usage.get('output_tokens'),
+            'cache_read_input_tokens': usage.get('cache_read_tokens', usage.get('cache_read_input_tokens')),
+        })
+    price = next((p for prefix, p in GEMINI_PRICES if model.startswith(prefix)), None)
+    if price is None:
+        return None
+    def n(value):
+        try:
+            return max(0.0, float(value or 0))
+        except (TypeError, ValueError):
+            return 0.0
+    plain, out = n(usage.get('input_tokens')), n(usage.get('output_tokens'))
+    read = n(usage.get('cache_read_tokens', usage.get('cache_read_input_tokens')))
+    p_in, p_out, p_read = price
+    return (plain * p_in + read * p_read + out * p_out) / 1e6
+
+
+class GeminiCosts(_TranscriptCosts):
+    """Antigravity's replies on this PC from its transcripts (~/.gemini/antigravity/brain and
+    ~/.gemini/antigravity-cli/brain), priced at API rates."""
+
+    def __init__(self, roots: list[Path] | Path):
+        super().__init__()
+        self.roots = [roots] if isinstance(roots, Path) else list(roots)
+
+    def _files(self) -> list[Path]:
+        found: list[Path] = []
+        for root in self.roots:
+            try:
+                found.extend(root.glob('*/.system_generated/logs/transcript.jsonl'))
+            except OSError:
+                continue
+        return found
+
+    def _line_ok(self, line: bytes) -> bool:
+        return b'"output_tokens"' in line or b'"input_tokens"' in line
+
+    def _parse_entry(self, key: str, entry: dict, oldest: float):
+        step = entry.get('step_index')
+        if step is None:
+            return None
+        cost = gemini_reply_cost(entry.get('model'), entry)
+        at = parse_time(entry.get('created_at'))
+        if cost is not None and at is not None and at >= oldest:
+            return f'{key}:{step}', at, cost
+        return None
+
+
+_gemini_costs: dict[str, GeminiCosts] = {}
+
+
+def gemini_costs(home: Path | None = None) -> GeminiCosts:
+    base = Path.home() if home is None else home
+    key = str(base)
+    if key not in _gemini_costs:
+        _gemini_costs[key] = GeminiCosts([
+            base / '.gemini' / 'antigravity' / 'brain',
+            base / '.gemini' / 'antigravity-cli' / 'brain',
+        ])
+    return _gemini_costs[key]
 
 
 def _window_from_codex(entry: dict | None, key: str, fallback_label: str, now: float) -> dict | None:
@@ -1341,11 +1458,17 @@ def fetch_gemini(home: Path | None = None, opener=_http_json, cred_reader=None) 
         try:
             windows, plan_label = _query_gemini_with_token(token, source=source, opener=opener)
             if windows:
+                try:
+                    estimate = gemini_costs(home).estimate(windows)
+                except Exception:
+                    estimate = {}
                 return {
                     'connected': True,
                     'signed_in': True,
                     'plan': plan_label,
                     'windows': windows,
+                    'estimate': estimate,
+                    'estimate_source': 'Antigravity',
                     'updated_at': time.time(),
                     'error': '',
                 }
@@ -1362,11 +1485,17 @@ def fetch_gemini(home: Path | None = None, opener=_http_json, cred_reader=None) 
                             try:
                                 windows, plan_label = _query_gemini_with_token(tok2, source=source, opener=opener)
                                 if windows:
+                                    try:
+                                        estimate = gemini_costs(home).estimate(windows)
+                                    except Exception:
+                                        estimate = {}
                                     return {
                                         'connected': True,
                                         'signed_in': True,
                                         'plan': plan_label,
                                         'windows': windows,
+                                        'estimate': estimate,
+                                        'estimate_source': 'Antigravity',
                                         'updated_at': time.time(),
                                         'error': '',
                                     }

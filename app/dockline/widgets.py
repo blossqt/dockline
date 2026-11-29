@@ -3299,7 +3299,8 @@ def _cost_lines(state: dict) -> list[str]:
     parts = [f'{_money(estimate[key])} {name}' for key, name in (('session', 'this session'),
                                                                    ('weekly', 'this week')) if key in estimate]
     if parts:
-        lines.append('Estimated API cost: ' + ', '.join(parts) + '. Claude Code on this PC, at API prices.')
+        source = state.get('estimate_source') or 'Claude Code'
+        lines.append(f'Estimated API cost: {", ".join(parts)}. {source} on this PC, at API prices.')
     spend = state.get('spend')
     if isinstance(spend, dict) and spend.get('used') is not None:
         currency = spend.get('currency') or 'USD'
