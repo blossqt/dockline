@@ -334,7 +334,7 @@ class Dock(QWidget):
         self.glass()
         self.place()
         if self.docked():
-            self.arrive(ARRIVE_FIRST_MS)     # docked, it comes in from beyond the edge once the taskbar has gone
+            self.arrive(ARRIVE_FIRST_MS)     # docked, it fades in once the taskbar has gone
         else:
             self.slide(True)
         if self.main and self.cfg['hide_taskbar']:
@@ -393,9 +393,8 @@ class Dock(QWidget):
         self.setProperty(theme._KEPT_CLEAR, self.docked())
 
     def arrive(self, wait: int = 200) -> None:
-        """Docked: go, then come in from beyond the screen's edge in a moment (once windows have made
-        room, and the Windows taskbar has gone), so the glass sees what is really behind the bar as it
-        slides over it."""
+        """Docked: go, then fade in where it rests in a moment (once windows have made room, and the
+        Windows taskbar has gone), so the glass sees what is really behind the bar (fade_in)."""
         if self.testing:
             return
         self.hide()
@@ -645,6 +644,30 @@ class Dock(QWidget):
             fill.setAlpha(min(255, fill.alpha() + 25))
         return fill
 
+    def fade_in(self, rest: QRect, then=None) -> None:
+        """Docked, the bar comes in where it rests, faded in rather than slid: shown there, its glass
+        first looks at what is behind it before it is on screen (suitetheme, on Show) - the wallpaper,
+        on every display. Slid in from beyond the edge, its first place on a scaled second display
+        (125%, beside a 100% main one) was not beyond the edge at all but inside it, and the glass
+        kept the bar itself and the Windows taskbar, smeared (0.5.51)."""
+        self.setWindowOpacity(0.0)
+        self.setGeometry(rest)
+        self.show()
+        self.sliding = True
+
+        def step(progress):
+            self.setWindowOpacity(progress)
+
+        def done():
+            self._slide = None
+            self.sliding = False
+            self.setWindowOpacity(1.0)
+            self.place()
+            if then:
+                then()
+
+        self._slide = motion.run(self, motion.OPEN_MS, step, done)
+
     def slide(self, coming: bool, then=None) -> None:
         """Come in from beyond the screen's edge, or go out past it, on the original's curve:
         220 ms in, 180 ms out."""
@@ -655,6 +678,9 @@ class Dock(QWidget):
                 pass
             self._slide = None
         rest = self.resting if not self.resting.isNull() else self.geometry()
+        if coming and not self.isVisible() and self.docked() and not rest.isNull():
+            self.fade_in(rest, then)
+            return
         away = (self.height() + 2 * L.MARGIN + 6) * (-1 if self.edge == 'top' else 1)
         now = self.y() - rest.y() if self.isVisible() else away
         start, end = (now if not coming or self.isVisible() else away, 0) if coming else (now, away)
