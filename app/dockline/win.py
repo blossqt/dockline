@@ -1108,6 +1108,23 @@ AI_APPS = {
     'chatgpt': (('chatgpt.exe',), 'ChatGPT', 'chatgpt', 'https://chatgpt.com'),
     'gemini': (('antigravity.exe',), 'Antigravity', 'antigravity', 'https://gemini.google.com'),
 }
+# Store (MSIX) installs have no Start menu shortcut: their AppUserModelIDs, started from the Apps folder
+AI_PACKAGES = {
+    'claude': 'Claude_pzs8sxrjxfjjc!Claude',
+    'chatgpt': 'OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!ChatGPT',
+}
+
+
+def apps_folder_has(app_id: str) -> bool:
+    """The shell's Apps folder knows this AppUserModelID (the app is installed)."""
+    _ole32.CoInitializeEx(None, 0x2)
+    item = ctypes.c_void_p()
+    if shell32.SHCreateItemFromParsingName('shell:AppsFolder\\' + app_id, None,
+                                           ctypes.byref(_IID_IShellItemImageFactory), ctypes.byref(item)) < 0 \
+            or not item:
+        return False
+    _com_release(item)
+    return True
 
 
 def start_menu_shortcut(name: str, folders=None) -> str:
@@ -1138,7 +1155,7 @@ def _has_link_scheme(scheme: str) -> bool:
 
 def open_ai_app(provider: str) -> bool:
     """Bring up an AI app (Claude, ChatGPT, Antigravity for Gemini) or start it: its window if it is
-    open, else its Start menu shortcut, else its link scheme (a Store install), else its web page.
+    open, else its Start menu shortcut, else its Store package, else its link scheme, else its web page.
     Started through the shell, as Explorer starts things: never a console window."""
     known = AI_APPS.get(provider)
     if known is None:
@@ -1151,6 +1168,9 @@ def open_ai_app(provider: str) -> bool:
     link = start_menu_shortcut(shortcut)
     if link:
         return shell_open(link)
+    package = AI_PACKAGES.get(provider, '')
+    if package and apps_folder_has(package):
+        return shell_open('explorer.exe', 'shell:AppsFolder\\' + package)
     if _has_link_scheme(scheme):
         return shell_open(scheme + '://')
     return shell_open(web)
