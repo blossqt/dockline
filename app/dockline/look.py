@@ -136,6 +136,11 @@ def _halo(painter: QPainter, rect: QRectF, flags, value: str) -> None:
 # that still reads, with a thin outline only where a line sits over light and dark at once. Set by
 # the dock: {the look's text colour: 'text', its dim colour: 'dim'}; empty for the solid looks.
 ADAPT: dict = {}
+# The bar's tile being painted (set by Tile.paintEvent): the widget words_at reads behind. Not
+# painter.device(): for a widget, PySide wrapped the QPaintDevice it returns as a second wrapper of
+# the same widget, and letting it go broke the real one - the next Python paintEvent crashed Dockline
+# (every AI card opened on the Glass bar in 0.5.45, 2026-11-30).
+PAINTING = None
 
 
 def words_at(painter: QPainter, rect: QRectF, color: QColor):
@@ -146,10 +151,9 @@ def words_at(painter: QPainter, rect: QRectF, color: QColor):
     if role is None:
         return color, None
     from PySide6.QtCore import QPoint
-    from PySide6.QtWidgets import QWidget
     from . import suitetheme
-    device = painter.device()
-    if not isinstance(device, QWidget):
+    device = PAINTING
+    if device is None:
         return color, None
     window = device.window()
     if not window.property(suitetheme._OWN_WORDS) or getattr(window, '_suite_shot', None) is None:

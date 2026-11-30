@@ -88,10 +88,13 @@ def child(variant: str) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) > 1:
+    chosen = VARIANTS
+    if len(sys.argv) > 1 and sys.argv[1] == '--only':
+        chosen = sys.argv[2:]
+    elif len(sys.argv) > 1:
         return child(sys.argv[1])
     results = {}
-    for variant in VARIANTS:
+    for variant in chosen:
         for attempt in range(2):
             started = time.monotonic()
             done = subprocess.run([sys.executable, '-X', 'faulthandler', __file__, variant],

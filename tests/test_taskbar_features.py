@@ -1184,6 +1184,7 @@ class GlassWordsTests(unittest.TestCase):
 
         class Tile(QWidget):
             def paintEvent(self, _):
+                L.PAINTING = self                       # as the dock's tiles say (widgets.Tile.paintEvent)
                 p = QPainter(self)
                 for name, rect in (('left', QRectF(10, 0, 180, 30)), ('right', QRectF(210, 0, 180, 30)),
                                    ('both', QRectF(100, 0, 200, 30))):
@@ -1192,6 +1193,7 @@ class GlassWordsTests(unittest.TestCase):
                         painted[(name, role)] = L.words_at(p, rect, colour)
                     L.text(p, rect, 'Drizzle', look.c(look.sub), 13)
                 p.end()
+                L.PAINTING = None
 
         tile = Tile(window)
         tile.setGeometry(0, 10, 400, 40)
@@ -1235,6 +1237,32 @@ class GlassWordsTests(unittest.TestCase):
         p.end()
         self.assertEqual(colour.rgba(), look.c(look.text).rgba())
         self.assertIsNone(words)
+
+
+    def test_words_never_ask_the_painter_for_its_device(self):
+        """painter.device() on a widget gave PySide a second wrapper of it, and letting that go broke
+        the real one: the next Python paintEvent crashed Dockline - every AI card opened on the Glass
+        bar in 0.5.45 (the user, 2026-11-30). Only the tile being painted (L.PAINTING) is read."""
+        from PySide6.QtGui import QPainter, QPixmap
+        from dockline import look as L
+        look = L.LOOKS['glass']
+        L.ADAPT = {look.c(look.text).rgba(): 'text', look.c(look.sub).rgba(): 'dim'}
+        self.addCleanup(setattr, L, 'ADAPT', {})
+
+        class Watched(QPainter):
+            def device(self):
+                raise AssertionError('painter.device() asked')
+
+        pixmap = QPixmap(40, 20)
+        p = Watched(pixmap)
+        try:
+            for colour in (look.c(look.text), look.c(look.sub)):
+                shade, words = L.words_at(p, QRectF(0, 0, 40, 20), colour)    # a card's ring, not a tile
+                self.assertEqual(shade.rgba(), colour.rgba())
+                self.assertIsNone(words)
+                L.text(p, QRectF(0, 0, 40, 20), 'Weekly', colour, 12)
+        finally:
+            QPainter.end(p)
 
 
 class TrayButtonTests(unittest.TestCase):

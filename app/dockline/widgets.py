@@ -262,6 +262,13 @@ class Tile(QWidget):
 
     # -- events
     def paintEvent(self, _):
+        outer, L.PAINTING = L.PAINTING, self             # the widget its words read behind (look.words_at)
+        try:
+            self._paint_tile()
+        finally:
+            L.PAINTING = outer
+
+    def _paint_tile(self) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         look = self.look
