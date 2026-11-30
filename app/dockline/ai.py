@@ -381,6 +381,10 @@ def _read_windows_gemini_credentials(advapi32) -> list[tuple[str, str, float | N
     return found
 
 
+AGY_RENEW_GAP = 300.0      # seconds between runs of the Antigravity CLI to renew its sign-in
+_agy_renewal = {'at': -1e9}
+
+
 def _refresh_antigravity_cli_token() -> bool:
     """Ask the local CLI to refresh its expired Windows Credential Manager token (no window, no AI tokens)."""
     exe = shutil.which('agy')
@@ -390,6 +394,10 @@ def _refresh_antigravity_cli_token() -> bool:
             exe = str(candidate)
     if not exe:
         return False
+    mono = time.monotonic()
+    if mono - _agy_renewal['at'] < AGY_RENEW_GAP:    # not again on every look while it can't renew
+        return False
+    _agy_renewal['at'] = mono
     try:
         res = subprocess.run([exe, 'models'], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
         return res.returncode == 0

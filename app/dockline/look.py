@@ -280,8 +280,12 @@ def glyph(painter: QPainter, rect: QRectF, name: str, color: QColor, pixels: flo
 
 
 def text(painter: QPainter, rect: QRectF, value: str, color: QColor, pixels: float, weight: int = 400,
-         align=Qt.AlignCenter) -> None:
-    painter.setFont(font(pixels, weight))
+         align=Qt.AlignCenter, family: str = '') -> None:
+    """A line of words; family: another typeface (serif_family(), a title's) than the dock's own."""
+    chosen = font(pixels, weight)
+    if family:
+        chosen.setFamily(family)
+    painter.setFont(chosen)
     metrics = painter.fontMetrics()
     shown = metrics.elidedText(value, Qt.ElideRight, int(rect.width()))
     # centred in its height by its letters, not its line's box (suitetheme.baseline)

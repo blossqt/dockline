@@ -1047,6 +1047,115 @@ def shell_open(program: str, arguments: str = '', folder: str | None = None, ver
     return shell32.ShellExecuteW(None, verb, program, arguments or None, folder or None, 1) > 32
 
 
+def _short(value: str) -> str:
+    """An app's name to match by: its file's name without .exe, or an AppUserModelID's first part."""
+    name = os.path.basename((value or '').replace('/', '\\')).lower()
+    if name.endswith('.exe'):
+        name = name[:-4]
+    return name.split('!')[0].split('_')[0].split('.')[0]
+
+
+def pick_media_window(app_id: str, title: str, windows: list, id_of=lambda w: '') -> int:
+    """The window playing a media session: one of its app's (by AppUserModelID, else by program
+    name, as Windows names a desktop app's session 'Spotify.exe' and a browser's 'MSEdge' or
+    'Chrome'), the one whose title holds what plays if there is one (the browser tab in front);
+    else any window whose title holds it. 0 if none. windows are win.Window, front first."""
+    wanted, short, song = (app_id or '').lower(), _short(app_id), (title or '').strip().lower()
+    mine = [w for w in windows if wanted and id_of(w).lower() == wanted]
+    if not mine and short:
+        mine = [w for w in windows if _short(w.path) == short or (len(short) >= 4 and short in _short(w.path))]
+    named = [w for w in (mine or windows) if song and song in w.title.lower()]
+    if named:
+        return named[0].hwnd
+    return mine[0].hwnd if mine else 0
+
+
+def bring_up_media_app(app_id: str, title: str = '') -> bool:
+    """Bring up the window playing a media session, or start its app (which, running, shows itself):
+    a packaged app through the shell's Apps folder, a desktop one by its running program's file."""
+    windows = app_windows(os.getpid())
+
+    def id_of(window):
+        try:
+            return app_id_of(window)[0]
+        except OSError:
+            return ''
+
+    hwnd = pick_media_window(app_id, title, windows, id_of)
+    if hwnd:
+        activate(hwnd)
+        return True
+    if '!' in (app_id or ''):
+        return shell_open('explorer.exe', 'shell:AppsFolder\\' + app_id)
+    short = _short(app_id)
+    found = ['']
+
+    def each(hwnd, _):                       # its windows are hidden (closed to the tray): start it again
+        path = process_path(window_pid(hwnd))
+        if path and _short(path) == short:
+            found[0] = path
+            return False
+        return True
+
+    if short:
+        user32.EnumWindows(WNDENUMPROC(each), 0)
+    return bool(found[0]) and shell_open(found[0])
+
+
+# The apps the AI Limits card's names open: (their programs, Start menu shortcut, link scheme, web page)
+AI_APPS = {
+    'claude': (('claude.exe',), 'Claude', 'claude', 'https://claude.ai'),
+    'chatgpt': (('chatgpt.exe',), 'ChatGPT', 'chatgpt', 'https://chatgpt.com'),
+    'gemini': (('antigravity.exe',), 'Antigravity', 'antigravity', 'https://gemini.google.com'),
+}
+
+
+def start_menu_shortcut(name: str, folders=None) -> str:
+    """The Start menu's shortcut called name (Claude.lnk), the user's or everyone's; '' if none."""
+    if folders is None:
+        folders = [os.path.join(os.environ.get(root, ''), 'Microsoft', 'Windows', 'Start Menu', 'Programs')
+                   for root in ('APPDATA', 'PROGRAMDATA')]
+    wanted = name.lower() + '.lnk'
+    for folder in folders:
+        if not folder or not os.path.isdir(folder):
+            continue
+        for here, _dirs, files in os.walk(folder):
+            for file in files:
+                if file.lower() == wanted:
+                    return os.path.join(here, file)
+    return ''
+
+
+def _has_link_scheme(scheme: str) -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme) as key:
+            winreg.QueryValueEx(key, 'URL Protocol')
+        return True
+    except (OSError, ImportError):
+        return False
+
+
+def open_ai_app(provider: str) -> bool:
+    """Bring up an AI app (Claude, ChatGPT, Antigravity for Gemini) or start it: its window if it is
+    open, else its Start menu shortcut, else its link scheme (a Store install), else its web page.
+    Started through the shell, as Explorer starts things: never a console window."""
+    known = AI_APPS.get(provider)
+    if known is None:
+        return False
+    programs, shortcut, scheme, web = known
+    for window in app_windows(os.getpid()):
+        if os.path.basename(window.path).lower() in programs:
+            activate(window.hwnd)
+            return True
+    link = start_menu_shortcut(shortcut)
+    if link:
+        return shell_open(link)
+    if _has_link_scheme(scheme):
+        return shell_open(scheme + '://')
+    return shell_open(web)
+
+
 def toggle_on_screen_keyboard() -> bool:
     """Windows' On-Screen Keyboard: open it, or close it when it is open already. True if it opened."""
     hwnd = user32.FindWindowW('OSKMainClass', None)

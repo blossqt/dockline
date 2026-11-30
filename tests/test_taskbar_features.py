@@ -3131,5 +3131,84 @@ class CardLookTests(Temp):
             dock.deleteLater()
 
 
+class MediaAndAppLinksTests(Temp):
+    """The media card's title opens the player, the AI Limits card's names their apps, and the media
+    card's glass rim is thin (the user, 2026-11-30)."""
+
+    def dock_with(self, widgets):
+        from dockline.dock import Dock
+        cfg = Config(None)
+        cfg['widgets'] = widgets
+        dock = Dock(cfg, testing=True)
+        self.addCleanup(dock.deleteLater)
+        self.addCleanup(dock.close)
+        return dock
+
+    def test_the_window_playing_is_found_by_app_and_by_what_plays(self):
+        from dockline.win import Window, pick_media_window
+        spotify = Window(1, 'Spotify Premium', 10, r'C:\Users\x\AppData\Roaming\Spotify\Spotify.exe')
+        edge_a = Window(2, 'Inbox - Outlook - Microsoft Edge', 11, r'C:\Program Files\Edge\msedge.exe')
+        edge_b = Window(3, 'Lofi beats - YouTube - Microsoft Edge', 11, r'C:\Program Files\Edge\msedge.exe')
+        store = Window(4, 'Media Player', 12, r'C:\Program Files\WindowsApps\Microsoft.ZuneMusic\Music.exe')
+        windows = [edge_a, spotify, edge_b, store]
+        ids = {4: 'Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic'}
+        id_of = lambda w: ids.get(w.hwnd, '')
+        self.assertEqual(pick_media_window('Spotify.exe', 'Some song', windows, id_of), 1)
+        self.assertEqual(pick_media_window('MSEdge', 'Lofi beats', windows, id_of), 3, 'the tab that plays')
+        self.assertEqual(pick_media_window('Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic', 'x',
+                                           windows, id_of), 4)
+        self.assertEqual(pick_media_window('Chrome', 'Nothing', windows, id_of), 0)
+
+    def test_the_start_menus_shortcut_is_found_by_name(self):
+        from dockline.win import start_menu_shortcut
+        folder = self.folder / 'Programs' / 'Anthropic'
+        folder.mkdir(parents=True)
+        (folder / 'Claude.lnk').write_bytes(b'')
+        self.assertTrue(start_menu_shortcut('claude', [str(self.folder / 'Programs')]).endswith('Claude.lnk'))
+        self.assertEqual(start_menu_shortcut('Antigravity', [str(self.folder / 'Programs')]), '')
+
+    def test_the_media_cards_title_is_serif_and_opens_the_player(self):
+        from PySide6.QtCore import QPointF
+        from dockline import look as L, widgets
+        dock = self.dock_with(['start', 'media'])
+        tile = next(t for t in dock.tiles if isinstance(t, widgets.MediaTile))
+        tile.click(QPointF(0, 0))
+        margins = tile.card.layout().contentsMargins()
+        self.assertEqual(margins.left(), widgets.MEDIA_PAD)
+        self.assertLess(widgets.MEDIA_PAD, 16, 'a thinner rim than the other cards')
+        page = tile.carousel.pages[0]
+        page.resize(328, widgets._MediaPage.HEIGHT)
+        words = page.title_words()
+        self.assertTrue(words.contains(words.center()))
+        self.assertLess(words.width(), page.width() - 28, 'only the words take the click, not the whole line')
+        tile.carousel.bring_up(page.session)
+        self.assertEqual(tile.carousel.brought, 'sample.music')
+        self.assertTrue(L.serif_family())
+
+    def test_an_ai_name_opens_its_app(self):
+        from dockline import widgets
+        dock = self.dock_with(['start', 'ai_limits'])
+        tile = next(t for t in dock.tiles if isinstance(t, widgets.AILimitsTile))
+        tile.open_provider('gemini')
+        self.assertEqual(tile.opened, 'gemini')
+        from dockline import win
+        self.assertEqual(win.AI_APPS['gemini'][1], 'Antigravity')
+
+    def test_the_antigravity_cli_is_not_run_again_on_every_look(self):
+        from dockline import ai
+        runs = []
+        old_which, old_run = ai.shutil.which, ai.subprocess.run
+        ai.shutil.which = lambda name: 'agy.exe'
+        ai.subprocess.run = lambda *a, **k: runs.append(k.get('creationflags')) or type('R', (), {'returncode': 1})()
+        ai._agy_renewal['at'] = -1e9
+        try:
+            ai._refresh_antigravity_cli_token()
+            ai._refresh_antigravity_cli_token()
+        finally:
+            ai.shutil.which, ai.subprocess.run = old_which, old_run
+            ai._agy_renewal['at'] = -1e9
+        self.assertEqual(runs, [ai.CREATE_NO_WINDOW], 'once, without a window')
+
+
 if __name__ == '__main__':
     unittest.main()
