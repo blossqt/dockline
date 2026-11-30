@@ -283,6 +283,7 @@ class Dock(QWidget):
         # on the glass bar, its text and dim colours read over what is behind (look.words_at)
         L.ADAPT = {look.c(look.text).rgba(): 'text', look.c(look.sub).rgba(): 'dim'} if look.glass else {}
         self.setFixedHeight(self.bar_height)
+        self.keep_clear()
         self.rebuild()
         self.glass()
         self.place()
@@ -327,6 +328,8 @@ class Dock(QWidget):
         win.no_activate(hwnd)
         self.glass()
         self.place()
+        if self.docked():
+            self.hide()           # docked, it comes in from beyond the edge: see arrive()
         self.slide(True)
         if self.main and self.cfg['hide_taskbar']:
             self.taskbar.hide()
@@ -377,6 +380,25 @@ class Dock(QWidget):
         """Auto-hide off: the bar keeps its band of the screen, as the Windows taskbar does, and fills
         it edge to edge - maximised windows sit right on it, with no strip of wallpaper between."""
         return not self.testing and not self.cfg.get('autohide', True)
+
+    def keep_clear(self) -> None:
+        """Docked, no window goes behind the bar: its glass keeps what it saw there as it came in (the
+        wallpaper), rather than make it up from the windows above it - which smeared them along it
+        in streaks (0.5.47)."""
+        self.setProperty(theme._KEPT_CLEAR, self.docked())
+
+    def arrive(self) -> None:
+        """Docked: go, then come in from beyond the screen's edge in a moment (once windows have made
+        room), so the glass sees what is really behind the bar as it slides over it."""
+        if self.testing:
+            return
+        self.hide()
+
+        def come():
+            if self.docked() and not self.isVisible() and not self.full_screen and self.screen_alive():
+                self.slide(True)
+
+        QTimer.singleShot(200, come)
 
     def place(self) -> None:
         if self.testing or self.moving or (not self.isVisible() and not self.tucked) or not self.screen_alive():
@@ -867,6 +889,8 @@ class Dock(QWidget):
             self.show()
         self.place()
         self.setGeometry(self.resting if not self.resting.isNull() else self.geometry())
+        if self.docked():
+            self.arrive()
         self._device = ''
         for tile in self.tiles:
             if tile.ID == 'apps':
@@ -1248,9 +1272,12 @@ class Dock(QWidget):
         if what == 'autohide':
             self.tucked = False
             self.away_since = time.monotonic() + 1.0 if self.autohide() else None
+            self.keep_clear()
             self.place()
             self.update()                            # square and flush when docked, rounded when not
-            if not self.isVisible():
+            if self.docked():
+                self.arrive()
+            elif not self.isVisible():
                 self.slide(True)
             return
         if what in ('look', 'size'):
