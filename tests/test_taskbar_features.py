@@ -3072,5 +3072,33 @@ class PlacementTests(Temp):
             dock.deleteLater()
 
 
+class InkTests(Temp):
+    """Every mark on the glass bar follows what is behind it, as its words do (the user,
+    2026-11-30: an empty AI ring and the media bars were all but invisible)."""
+
+    def test_greys_follow_the_words_and_colours_stay(self):
+        from types import SimpleNamespace
+        from PySide6.QtGui import QPainter, QPixmap
+        from dockline import look as L
+        saved = L.ADAPT, L._words_behind
+        L.ADAPT = {QColor('#0a0a0a').rgba(): 'text', QColor(60, 60, 68).rgba(): 'dim'}
+        L._words_behind = lambda painter, rect: SimpleNamespace(text=QColor('#f4f4f7'), dim=QColor('#c0c0c8'))
+        canvas = QPixmap(10, 10)
+        painter = QPainter(canvas)
+        try:
+            spot = QRectF(0, 0, 10, 10)
+            self.assertEqual(L.ink(painter, spot, QColor('#0a0a0a')).name(), '#f4f4f7')          # the text
+            track = L.ink(painter, spot, QColor(0, 0, 0, 34))                                    # a ring's track
+            self.assertEqual(track.name(), '#f4f4f7')
+            self.assertGreaterEqual(track.alphaF(), L.TRACK_READ - 0.01)
+            self.assertEqual(L.ink(painter, spot, QColor('#18181b')).name(), '#f4f4f7')          # the Start logo
+            self.assertEqual(L.ink(painter, spot, QColor('#e08a1e')).name(), '#e08a1e')          # amber: kept
+            L.ADAPT = {}
+            self.assertEqual(L.ink(painter, spot, QColor('#0a0a0a')).name(), '#0a0a0a')          # solid looks
+        finally:
+            painter.end()
+            L.ADAPT, L._words_behind = saved
+
+
 if __name__ == '__main__':
     unittest.main()
