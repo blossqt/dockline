@@ -1090,6 +1090,7 @@ _glass: bool | None = None
 _TICK = '_suite_tick'          # a check box's step through its animation, 0 to 1
 _FROSTED = '_suite_frosted'
 _OWN_WORDS = '_suite_own_words'      # frost(own_words=True): words(), not the tint, keep it readable
+_KEPT_CLEAR = '_suite_kept_clear'    # frost(kept_clear=True): no window ever goes behind it
 
 
 def glass_on() -> bool:
@@ -1658,16 +1659,22 @@ def _glass_palette(palette: QPalette) -> QPalette:
     return out
 
 
-def frost(window: QWidget, fade: bool = True, backdrop: str | None = None, own_words: bool = False) -> None:
+def frost(window: QWidget, fade: bool = True, backdrop: str | None = None, own_words: bool = False,
+          kept_clear: bool = False) -> None:
     """Make a window glass, with the suite's animations - call before it is first shown. A
     frameless window then paints itself with paint_glass() and no shadow when glass_on(), and
     opens with an animation - unless not fade, for one that sees to its own opacity. A framed one
     can have a backdrop: a picture (a file) laid faintly over it, under its contents. own_words: a
     frameless window that paints its own words in words()' colours - its glass then keeps one
-    tint, and the words, not the glass, change to stay readable over what is behind."""
+    tint, and the words, not the glass, change to stay readable over what is behind. kept_clear:
+    a frameless window Windows keeps other windows from going under (Dockline's bar with auto-hide
+    off, an app bar): what is behind it changes only when it moves, so its glass keeps what it
+    last saw there rather than make it up from what is around it - the windows beside it, which
+    came out as streaks of them stretched across it (Dockline 0.5.47)."""
     window.installEventFilter(_frosting())
     window.setProperty(_FROSTED, True)
     window.setProperty(_OWN_WORDS, own_words)
+    window.setProperty(_KEPT_CLEAR, kept_clear)
     window.setProperty('_suite_fade', fade)
     window._suite_backdrop = backdrop
     if glass_on():
@@ -2097,11 +2104,12 @@ def _heal_in(shot: QImage, origin: QPoint, rects) -> QImage:
 
 
 def _clean(shot, got: QRect, want: QRect, dragged: list = (), covered: QRect | None = None,
-           before: QImage | None = None, before_at: QPoint | None = None) -> QImage:
+           before: QImage | None = None, before_at: QPoint | None = None, kept_clear: bool = False) -> QImage:
     """A shot of the screen (a QImage), on any thread, as the glass wants it: the images of anything
     being dragged taken out (dragged, in its pixels: _heal), where the window is on screen (covered,
     with its shadow) filled in from its last clean shot (before, of the screen from before_at) - or
-    healed from around it when the scene behind changed meanwhile - and only then made up past any
+    healed from around it when the scene behind changed meanwhile (never, kept_clear: nothing goes
+    behind that window, whatever comes and goes around it) - and only then made up past any
     screen edge to the size wanted (so the window itself is never stretched beyond the edge)."""
     if dragged:
         shot = _heal(shot, dragged)
@@ -2114,7 +2122,8 @@ def _clean(shot, got: QRect, want: QRect, dragged: list = (), covered: QRect | N
                 before_box = QRect(before_at.x(), before_at.y(),
                                    round(before.width() / b_dpr), round(before.height() / b_dpr))
                 reused = on_screen.intersected(before_box)
-            if not reused.isEmpty() and not _scene_changed(shot, got.topLeft(), before, before_at, covered, got):
+            if not reused.isEmpty() and (kept_clear or
+                                         not _scene_changed(shot, got.topLeft(), before, before_at, covered, got)):
                 painter = QPainter(shot)
                 painter.setClipRect(QRectF(reused.translated(-got.topLeft())))
                 painter.drawImage(QPointF(before_at.x() - got.x(), before_at.y() - got.y()), before)
@@ -2291,6 +2300,7 @@ def _capture_later(window: QWidget, final: bool) -> bool:
     window._suite_box = now_box
     box = prev_box.united(now_box)
     before, before_at = getattr(window, '_suite_clean', None), getattr(window, '_suite_clean_at', None)
+    kept_clear = bool(window.property(_KEPT_CLEAR))
     ref = weakref.ref(window)
 
     def make(image):
@@ -2299,7 +2309,7 @@ def _capture_later(window: QWidget, final: bool) -> bool:
             live_box = _logical_window(hwnd, origin, dpr)
             both = box.united(live_box) if live_box is not None else box
             covered = both.adjusted(-_SHADOW, -_SHADOW, _SHADOW, _SHADOW)
-        clean = _clean(image, got, want, _drag_images(native), covered, before, before_at)
+        clean = _clean(image, got, want, _drag_images(native), covered, before, before_at, kept_clear)
         return _made(clean, want, want, blur, framed, tone, margin), None if framed else clean
 
     def then(made):
@@ -2711,7 +2721,8 @@ def _watch_around(window: QWidget, start: bool = False, stop: bool = False) -> N
         return
     if not window.isVisible() or _live(window) or _waiting_for_paint(window) \
             or getattr(window, '_suite_gliding', False) or window.windowOpacity() < 0.99 \
-            or not _screen_glass(window) or _button_down() or quiet_now():
+            or not _screen_glass(window) or _button_down() or quiet_now() \
+            or window.property(_KEPT_CLEAR):          # what changes around it is never behind it
         return
     found = _around_of(window)
     if found is None:
