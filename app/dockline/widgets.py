@@ -1061,13 +1061,14 @@ class AppsTile(Tile):
             painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
         else:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(look.c(look.track))
+            painter.setBrush(L.ink(painter, target, look.c(look.track)))
             painter.drawRoundedRect(target, size * 0.2, size * 0.2)
         started = self.launches.get(key)
         if group.windows or started is not None:
             front = self.bars(key, 1.0 if focused else 0.0)
             width = rect.width() * (0.1 + 0.2 * front)
-            colour = motion.mix(look.c(look.sub), look.c(look.accent), front)
+            under = QRectF(rect.center().x() - rect.width() * 0.15, rect.bottom() - 5, rect.width() * 0.3, 2.5)
+            colour = motion.mix(L.ink(painter, under, look.c(look.sub)), L.ink(painter, under, look.c(look.accent)), front)
             if started is not None and motion.on():
                 colour.setAlphaF(colour.alphaF() * motion.breath(now - started['at']))
             painter.setPen(Qt.NoPen)
@@ -1678,11 +1679,12 @@ class BatteryTile(Tile):
     def paint(self, painter, rect, look):
         side = rect.height()
         body = QRectF(rect.x() + 10, rect.center().y() - side * 0.15, side * 0.5, side * 0.3)
-        painter.setPen(QPen(look.c(look.sub), 1.5))
+        mark = L.ink(painter, body, look.c(look.sub))
+        painter.setPen(QPen(mark, 1.5))
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(body, 4, 4)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(look.c(look.sub))
+        painter.setBrush(mark)
         painter.drawRoundedRect(QRectF(body.right() + 1.5, body.center().y() - 3, 2.5, 6), 1, 1)
         text_rect = QRectF(body.right() + 9, rect.y(), rect.right() - body.right() - 12, side)
         if self.state is None:
@@ -2389,7 +2391,7 @@ class MediaTile(Tile):
             left = rect.center().x() - side / 2
             bottom = rect.center().y() + side / 2
             painter.setPen(Qt.NoPen)
-            painter.setBrush(look.c(look.text))
+            painter.setBrush(L.ink(painter, QRectF(left, bottom - side, side, side), look.c(look.text)))
             for number, phase in enumerate(self.BARS):
                 level = 0.3 + 0.7 * (0.5 + 0.5 * math.sin(now * (5.2 + number * 0.9) + phase))
                 height = side * level
