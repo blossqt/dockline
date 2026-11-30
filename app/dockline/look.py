@@ -150,20 +150,56 @@ def words_at(painter: QPainter, rect: QRectF, color: QColor):
     role = ADAPT.get(QColor(color).rgba()) if ADAPT else None
     if role is None:
         return color, None
+    return _shade(painter, rect, color, role)
+
+
+def _words_behind(painter: QPainter, rect: QRectF):
+    """suitetheme.Words for rect of the bar's tile being painted - None off the glass bar."""
     from PySide6.QtCore import QPoint
     from . import suitetheme
     device = PAINTING
     if device is None:
-        return color, None
+        return None
     window = device.window()
     if not window.property(suitetheme._OWN_WORDS) or getattr(window, '_suite_shot', None) is None:
-        return color, None
+        return None
     seen = painter.transform().mapRect(QRectF(rect))
     corner = device.mapTo(window, QPoint(0, 0))
-    words = suitetheme.words(window, seen.translated(corner.x(), corner.y()))
+    return suitetheme.words(window, seen.translated(corner.x(), corner.y()))
+
+
+TRACK_READ = 0.24     # how strong an empty ring's or bar's track shows on the glass bar, at the least
+
+
+def _shade(painter: QPainter, rect: QRectF, color: QColor, role: str):
+    words = _words_behind(painter, rect)
+    if words is None:
+        return color, None
+    base = QColor(color)
+    if role == 'track':                   # a ring's or bar's empty part, a faint line: the words' tone, faint
+        shade = QColor(words.text)
+        shade.setAlphaF(max(base.alphaF(), TRACK_READ))
+        return shade, words
     shade = QColor(words.dim if role == 'dim' else words.text)
-    shade.setAlphaF(QColor(color).alphaF() if role == 'text' else 1.0)
+    shade.setAlphaF(base.alphaF() if role == 'text' else 1.0)
     return shade, words
+
+
+def ink(painter: QPainter, rect: QRectF, color: QColor) -> QColor:
+    """The colour a widget's marks in color - an icon, the equaliser's bars, a ring and its track,
+    the Start logo - take at rect on the glass bar, so they read over what is behind as its words do
+    (the user, 2026-11-30: "visibility color change should apply to all widgets"). The look's own
+    colours and any grey (black or white, faint or not) follow; a colour (a ring's green, amber or
+    red, a flashing app's orange) stays. As it is off the glass bar."""
+    if not ADAPT:
+        return color
+    base = QColor(color)
+    role = ADAPT.get(base.rgba())
+    if role is None:
+        if max(base.red(), base.green(), base.blue()) - min(base.red(), base.green(), base.blue()) > 16:
+            return color                  # a colour of its own: kept
+        role = 'text' if base.alphaF() >= 0.5 else 'track'
+    return _shade(painter, rect, base, role)[0]
 
 
 _OUTLINE = ((-1, 0), (1, 0), (0, -1), (0, 1), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7))
@@ -260,6 +296,7 @@ def text(painter: QPainter, rect: QRectF, value: str, color: QColor, pixels: flo
 
 def ring(painter: QPainter, rect: QRectF, share: float, color: QColor, track: QColor, width: float) -> None:
     inset = rect.adjusted(width / 2, width / 2, -width / 2, -width / 2)
+    track, color = ink(painter, rect, track), ink(painter, rect, color)
     painter.setBrush(Qt.NoBrush)
     painter.setPen(QPen(track, width, Qt.SolidLine, Qt.RoundCap))
     painter.drawEllipse(inset)
@@ -270,6 +307,7 @@ def ring(painter: QPainter, rect: QRectF, share: float, color: QColor, track: QC
 
 def bar(painter: QPainter, rect: QRectF, share: float, color: QColor, track: QColor) -> None:
     radius = rect.height() / 2
+    track, color = ink(painter, rect, track), ink(painter, rect, color)
     painter.setPen(Qt.NoPen)
     painter.setBrush(track)
     painter.drawRoundedRect(rect, radius, radius)
@@ -286,7 +324,7 @@ def windows_logo(painter: QPainter, rect: QRectF, color: QColor) -> None:
     left = rect.center().x() - side / 2
     top = rect.center().y() - side / 2
     painter.setPen(Qt.NoPen)
-    painter.setBrush(color)
+    painter.setBrush(ink(painter, rect, color))
     for row in range(2):
         for column in range(2):
             painter.drawRoundedRect(QRectF(left + column * (cell + gap), top + row * (cell + gap), cell, cell),
