@@ -900,9 +900,6 @@ def full_screen_in_front(own_pid: int, device: str | None = None) -> bool:
     cls = _class_name(hwnd)
     if cls in DESKTOP_CLASSES or cls in START_CLASSES or window_pid(hwnd) == own_pid:
         return False
-    if user32.IsZoomed(hwnd):
-        return False                     # maximised (a browser, an editor): with the taskbar hidden it also
-                                         # covers the screen, but the dock must still come up over it
     if user32.GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION == WS_CAPTION:
         return False                     # a window with a title bar is not a game or a full-screen video
     info = _MonitorInfo()
@@ -910,6 +907,15 @@ def full_screen_in_front(own_pid: int, device: str | None = None) -> bool:
     monitor = user32.MonitorFromWindow(hwnd, 2)              # MONITOR_DEFAULTTONEAREST
     if not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
         return False
+    work, whole = info.rcWork, info.rcMonitor
+    kept = (work.left, work.top, work.right, work.bottom) != (whole.left, whole.top, whole.right, whole.bottom)
+    if user32.IsZoomed(hwnd) and not kept:
+        return False                     # maximised (Discord, without a title bar): with nothing keeping
+                                         # screen space it also covers the screen, but the dock must still
+                                         # come up over it. Where a docked bar keeps its band, a maximised
+                                         # window stops above it, so one covering the screen is full screen:
+                                         # a browser maximised, then put full screen for a video, stays
+                                         # "maximised", and the docked bar stayed over the video (0.5.52).
     if device is None and not info.dwFlags & 1:
         return False                                         # not on the main screen, where the dock is
     if device is not None and monitor_name(hwnd) != device:
