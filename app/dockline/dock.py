@@ -9,7 +9,7 @@ import time
 import winreg
 from ctypes import wintypes
 
-from PySide6.QtCore import QEventLoop, QPoint, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QEventLoop, QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QCursor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QWidget
 
@@ -104,6 +104,25 @@ class GlassMenu(QMenu):
 
 
 SECOND_WIDGETS = ['start', 'apps', 'clock']     # a dock on another display, as Windows' second taskbars
+
+
+def physical_screen(g: QRect, ratio: float, known=None) -> tuple[int, int, int, int]:
+    """A display's area in Windows' own pixels (left, top, right, bottom): as Windows gives it (known,
+    the win.monitors() entry with the same top-left corner), else worked out from Qt's. Qt keeps
+    each display's top-left corner in Windows' pixels and scales only its size, so a display beside
+    or above a scaled main one is NOT at its corner times its scale (a second display's bar
+    reserved most of that display and sat near its top: Dockline 0.5.46 and before)."""
+    if known:
+        return tuple(known[0])
+    return g.left(), g.top(), g.left() + round(g.width() * ratio), g.top() + round(g.height() * ratio)
+
+
+def to_logical(rect, g: QRect, physical, ratio: float) -> QRect:
+    """A rectangle on a display in Windows' pixels (left, top, right, bottom), in Qt's."""
+    left, top, right, bottom = rect
+    x = g.left() + round((left - physical[0]) / ratio)
+    y = g.top() + round((top - physical[1]) / ratio)
+    return QRect(x, y, round((right - left) / ratio), round((bottom - top) / ratio))
 
 
 class Dock(QWidget):
@@ -354,6 +373,11 @@ class Dock(QWidget):
         if self.isVisible():
             win.round_corners(int(self.winId()), False)   # the dock draws its own corners
 
+    def docked(self) -> bool:
+        """Auto-hide off: the bar keeps its band of the screen, as the Windows taskbar does, and fills
+        it edge to edge - maximised windows sit right on it, with no strip of wallpaper between."""
+        return not self.testing and not self.cfg.get('autohide', True)
+
     def place(self) -> None:
         if self.testing or self.moving or (not self.isVisible() and not self.tucked) or not self.screen_alive():
             return
@@ -361,7 +385,7 @@ class Dock(QWidget):
         screen = self.target_screen
         ratio = screen.devicePixelRatio()
         g = screen.geometry()
-        thickness = self.bar_height + 2 * L.MARGIN
+        thickness = self.bar_height if self.docked() else self.bar_height + 2 * L.MARGIN
         if self.autohide():                          # no screen space kept for it, as an auto-hidden taskbar
             if self.appbar is not None:
                 self.appbar.remove()
@@ -374,23 +398,44 @@ class Dock(QWidget):
             return
         if self.appbar is None:
             self.appbar = win.AppBar(int(self.winId()))
-        physical = (round(g.left() * ratio), round(g.top() * ratio), round((g.left() + g.width()) * ratio),
-                    round((g.top() + g.height()) * ratio))
+        physical = physical_screen(g, ratio, next((m for m in win.monitors().values() if m[0][:2] == (g.left(), g.top())), None))
         edge = win.ABE_TOP if self.edge == 'top' else win.ABE_BOTTOM
-        left, top, right, bottom = self.appbar.place(edge, physical, round(thickness * ratio))
-        band = QRect(round(left / ratio), round(top / ratio), round((right - left) / ratio),
-                     round((bottom - top) / ratio))
+        given = self.appbar.place(edge, physical, round(thickness * ratio))
+        band = to_logical(given, g, physical, ratio)
         self.band = band
         target = self.compact(band)
         self.resting = target
+        if self._fit is None:
+            self.set_sides(self.sides_for(target.width()))
         if target != self.geometry() and not self.sliding and self._fit is None:
             self.setGeometry(target)
 
     def compact(self, band: QRect) -> QRect:
-        """A bar in the middle of the band, as wide as its widgets and apps, at most the band."""
+        """A bar in the middle of the band, as wide as its widgets and apps, at most the band - or,
+        docked, the whole band, its widgets and apps in the middle of it."""
+        if self.docked():
+            top = band.y() if self.edge == 'top' else band.y() + band.height() - self.bar_height
+            return QRect(band.x(), top, band.width(), self.bar_height)
+        self.set_sides(L.GAP)
         room = band.width() - 2 * L.MARGIN
         width = min(self.row.sizeHint().width(), room)
         return QRect(band.center().x() - width // 2 + 1, band.y() + L.MARGIN, width, self.bar_height)
+
+    def content_width(self) -> int:
+        """How wide the widgets and apps are, with the bar's usual space at each end."""
+        m = self.row.contentsMargins()
+        return self.row.sizeHint().width() - m.left() - m.right() + 2 * L.GAP
+
+    def sides_for(self, width: int) -> int:
+        """The space at each end of a docked bar that puts its widgets and apps in its middle."""
+        if not self.docked():
+            return L.GAP
+        return max(L.GAP, (width - self.content_width()) // 2)
+
+    def set_sides(self, side: int) -> None:
+        m = self.row.contentsMargins()
+        if m.left() != side or m.right() != side:
+            self.row.setContentsMargins(side, L.GAP, side, L.GAP)
 
     def fit_soon(self) -> None:
         self.fit_later.start()
@@ -411,6 +456,7 @@ class Dock(QWidget):
             self._fit = None
         target = self.compact(self.band)
         self.resting = target
+        self.set_sides(self.sides_for(target.width()))
         if self.isVisible() and not self.sliding:
             self.setGeometry(target)
 
@@ -424,15 +470,33 @@ class Dock(QWidget):
         target = self.compact(self.band)
         self.resting = target
         if self.sliding or not self.isVisible():
-            return
-        start = self.geometry()
-        if start == target:
+            self.set_sides(self.sides_for(target.width()))
             return
         if self._fit is not None:
             try:
                 self._fit.stop()
             except RuntimeError:
                 pass
+            self._fit = None
+        if self.docked():                          # the bar stays; its widgets glide to the new middle
+            before, after = self.row.contentsMargins().left(), self.sides_for(target.width())
+            if self.geometry() != target:
+                self.setGeometry(target)
+            if before == after:
+                return
+
+            def glide(progress):
+                self.set_sides(round(before + (after - before) * progress))
+
+            def settled():
+                self._fit = None
+                self.set_sides(self.sides_for(self.resting.width()))
+
+            self._fit = motion.run(self, motion.OPEN_MS, glide, settled)
+            return
+        start = self.geometry()
+        if start == target:
+            return
 
         def step(progress):
             self.setGeometry(QRect(round(start.x() + (target.x() - start.x()) * progress), target.y(),
@@ -885,12 +949,18 @@ class Dock(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         look = self.look
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        docked = self.docked() and not self.moving
+        radius = 0 if docked else 14              # docked: square, flush with the screen's edges
         if look.glass:
-            theme.paint_glass(painter, QRectF(self.rect()), 14)    # the suite's frosted glass
+            theme.paint_glass(painter, QRectF(self.rect()), radius)    # the suite's frosted glass
             return
-        painter.setPen(QPen(look.c(look.edge), 1))
+        painter.setPen(Qt.NoPen if docked else QPen(look.c(look.edge), 1))
         painter.setBrush(look.c(look.bar))
-        painter.drawRoundedRect(rect, 14, 14)
+        painter.drawRoundedRect(rect, radius, radius)
+        if docked:                                # one hairline, along the side that faces the windows
+            painter.setPen(QPen(look.c(look.edge), 1))
+            y = rect.bottom() if self.edge == 'top' else rect.top()
+            painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
 
     # ------------------------------------------------------------ moving the dock
 
@@ -956,7 +1026,8 @@ class Dock(QWidget):
             for other in others:
                 if other.pos() != seen[other]:
                     self.glide(other, seen[other], other.pos())
-        left = max(0, min(self.width() - tile.width(), x - (self.drag_offset - self.mapToGlobal(QPoint(0, 0)).x()
+        sides = self.row.contentsMargins()
+        left = max(sides.left() - L.GAP, min(self.width() - sides.right() + L.GAP - tile.width(), x - (self.drag_offset - self.mapToGlobal(QPoint(0, 0)).x()
                                                              + self.mapToGlobal(QPoint(0, 0)).x())))
         tile.move(round(left), tile.y())
 
@@ -1178,6 +1249,7 @@ class Dock(QWidget):
             self.tucked = False
             self.away_since = time.monotonic() + 1.0 if self.autohide() else None
             self.place()
+            self.update()                            # square and flush when docked, rounded when not
             if not self.isVisible():
                 self.slide(True)
             return
