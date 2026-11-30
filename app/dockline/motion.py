@@ -225,6 +225,7 @@ class Roll:
         painter.setClipRect(QRectF(rect.x() - rect.width(), rect.y(), rect.width() * 3, rect.height()),
                             Qt.IntersectClip)
         flags = Qt.AlignRight | Qt.AlignVCenter
+        color, words = L.words_at(painter, rect, color)          # one colour for the whole reading
         x = right
         for a, b in zip(reversed(old), reversed(new)):
             step = max(metrics.horizontalAdvance(a), metrics.horizontalAdvance(b))
@@ -239,7 +240,7 @@ class Roll:
                     continue
                 painter.setOpacity(alpha)
                 place = slot.translated(0, shift)
-                L._halo(painter, place, flags, char)
+                L._outline(painter, place, flags, char, words)
                 painter.setPen(color)
                 painter.drawText(place, flags, char)
         painter.setOpacity(1.0)
