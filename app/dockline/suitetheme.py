@@ -69,7 +69,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplicat
                                QPushButton, QStackedWidget, QStatusBar, QStyle, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 __all__ = ['ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install', 'Colors', 'is_dark', 'veil',
-           'colors', 'ink', 'font', 'serif', 'paint_shadow', 'card_style', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
+           'colors', 'ink', 'Words', 'words', 'draw_words', 'font', 'serif', 'paint_shadow', 'card_style', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
            'glass_on', 'frost', 'paint_glass', 'css', 'fade_in', 'LOOKS', 'look',
            'glass_clear', 'set_glass_clear', 'glass_settled', 'CLEAR_DEFAULT', 'CLEAR_FORMER_MOST',
            'motion_on', 'motion_chosen', 'set_motion', 'MODES', 'mode', 'set_mode', 'app_mode', 'restyle',
@@ -1089,6 +1089,7 @@ def panel_css(selector: str, radius: int = 12) -> str:
 _glass: bool | None = None
 _TICK = '_suite_tick'          # a check box's step through its animation, 0 to 1
 _FROSTED = '_suite_frosted'
+_OWN_WORDS = '_suite_own_words'      # frost(own_words=True): words(), not the tint, keep it readable
 
 
 def glass_on() -> bool:
@@ -1657,13 +1658,16 @@ def _glass_palette(palette: QPalette) -> QPalette:
     return out
 
 
-def frost(window: QWidget, fade: bool = True, backdrop: str | None = None) -> None:
+def frost(window: QWidget, fade: bool = True, backdrop: str | None = None, own_words: bool = False) -> None:
     """Make a window glass, with the suite's animations - call before it is first shown. A
     frameless window then paints itself with paint_glass() and no shadow when glass_on(), and
     opens with an animation - unless not fade, for one that sees to its own opacity. A framed one
-    can have a backdrop: a picture (a file) laid faintly over it, under its contents."""
+    can have a backdrop: a picture (a file) laid faintly over it, under its contents. own_words: a
+    frameless window that paints its own words in words()' colours - its glass then keeps one
+    tint, and the words, not the glass, change to stay readable over what is behind."""
     window.installEventFilter(_frosting())
     window.setProperty(_FROSTED, True)
+    window.setProperty(_OWN_WORDS, own_words)
     window.setProperty('_suite_fade', fade)
     window._suite_backdrop = backdrop
     if glass_on():
@@ -2773,6 +2777,12 @@ def _frost_tint(window: QWidget) -> int:
     """How much frosted glass tints what is behind it (0 to 255): canvasui.dev's quarter (black at
     25%, on dark), and more only where text on it would be hard to read - over what is bright
     under light text, or dark under dark text, or busy."""
+    if window.property(_OWN_WORDS):
+        # Its words take a colour that reads over what is behind (words()), so the glass keeps
+        # canvasui.dev's quarter wherever it opens. Thickened for the words instead, it turned a
+        # milky grey over a dark program, under faint dark words (Keytap's pop-up over Discord,
+        # 2026-11-30); the user wanted the words to change, not the glass.
+        return _clear_scaled(64 if is_dark() else 56)
     tone = getattr(window, '_suite_tone', None) or (0.5, 0.05)
     mean, busy = tone[0], tone[1]
     low, high = (tone[2], tone[3]) if len(tone) > 3 else (mean, mean)
@@ -2802,12 +2812,141 @@ def _paint_frosted(painter, rect, radius: float, window: QWidget, lens: QPixmap)
     painter.setClipPath(path)
     painter.drawPixmap(QRectF(0, 0, lens.width() / dpr, lens.height() / dpr), lens, QRectF(lens.rect()))
     painter.setClipping(False)
-    alpha = _frost_tint(window)
-    painter.fillPath(path, walled(QColor(0, 0, 0, alpha) if dark else QColor(255, 255, 255, alpha)))
+    painter.fillPath(path, _frost_fill(window))
     painter.setPen(QPen(QColor(255, 255, 255, 26) if dark else QColor(0, 0, 0, 22), 1))
     painter.setBrush(Qt.NoBrush)
     painter.drawPath(path)
     painter.restore()
+
+
+def _frost_fill(window: QWidget) -> QColor:
+    """The tint frosted glass lays over what is behind it."""
+    alpha = _frost_tint(window)
+    return walled(QColor(0, 0, 0, alpha) if is_dark() else QColor(255, 255, 255, alpha))
+
+
+@dataclass(frozen=True)
+class Words:
+    """Colours for words painted on glass, and for what sits among them: text, dim (a line under
+    it), chip (a little pill behind a word), whether they are light (on something dark), and a
+    halo to draw round them (draw_words) where no one colour reads over all that is behind - a
+    line half over a dark program and half over a white page."""
+    text: QColor
+    dim: QColor
+    chip: QColor
+    light: bool
+    halo: QColor | None = None
+
+
+LIGHT_WORDS, DARK_WORDS = QColor('#f4f4f7'), QColor('#16161b')
+WORDS_READ = 4.5          # the contrast words keep with what is behind them, as WCAG asks of text
+DIM_READ = 3.6            # and a dim line under them, still easy to read but plainly the lesser
+_WORDS_LEAN = 1.15        # the mode's own colour stays unless the other reads this much better
+
+
+def _relative(color: QColor) -> float:
+    """How bright a colour looks (WCAG's relative luminance, 0 to 1)."""
+    def linear(v: float) -> float:
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+    return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) + 0.0722 * linear(color.blueF())
+
+
+def _contrast(a: float, b: float) -> float:
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+def _mix(a: QColor, b: QColor, share: float) -> QColor:
+    """a, share of the way to b."""
+    return QColor(round(a.red() + (b.red() - a.red()) * share), round(a.green() + (b.green() - a.green()) * share),
+                  round(a.blue() + (b.blue() - a.blue()) * share))
+
+
+def _words_for(behind: list[QColor], dark: bool) -> Words:
+    """Words' colours over the spots of glass behind them: light or dark, whichever keeps the most
+    contrast with the spot it reads worst on (each spot, not their average: over half a dark
+    program and half a white page, the average is a grey both would read on), and a dim colour
+    as far towards the glass as it can go and still read."""
+    shades = [_relative(spot) for spot in behind]
+    worst_light = min(_contrast(_relative(LIGHT_WORDS), shade) for shade in shades)
+    worst_dark = min(_contrast(_relative(DARK_WORDS), shade) for shade in shades)
+    if dark:
+        light = worst_light * _WORDS_LEAN >= worst_dark
+    else:
+        light = worst_light > worst_dark * _WORDS_LEAN
+    text = QColor(LIGHT_WORDS if light else DARK_WORDS)
+    middle = QColor(round(sum(s.red() for s in behind) / len(behind)),
+                    round(sum(s.green() for s in behind) / len(behind)),
+                    round(sum(s.blue() for s in behind) / len(behind)))
+    dim = QColor(text)
+    for share in (0.5, 0.42, 0.34, 0.26, 0.18, 0.1):
+        tried = _mix(text, middle, share)
+        if min(_contrast(_relative(tried), shade) for shade in shades) >= DIM_READ:
+            dim = tried
+            break
+    chip = QColor(255, 255, 255, 34) if light else QColor(0, 0, 0, 22)
+    halo = None
+    if (worst_light if light else worst_dark) < WORDS_READ:
+        halo = QColor(DARK_WORDS if light else LIGHT_WORDS)
+        halo.setAlpha(90)
+    return Words(text, dim, chip, light, halo)
+
+
+_HALO = ((-1, 0), (1, 0), (0, -1), (0, 1), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7))
+
+
+def draw_words(painter: QPainter, rect, flags, text: str, color: QColor, words: Words | None = None) -> None:
+    """draw_line() in color, with words' halo round it where it has one (words())."""
+    if words is not None and words.halo is not None:
+        r = QRectF(rect)
+        painter.setPen(words.halo)
+        for dx, dy in _HALO:
+            draw_line(painter, r.translated(dx, dy), flags, text)
+    painter.setPen(color)
+    draw_line(painter, rect, flags, text)
+
+
+_WORD_SPOTS = 12          # spots taken along a line of words (and 3 down it)
+
+
+def words(painter, rect) -> Words:
+    """Colours for words a frameless pop-up paints at rect (frost(own_words=True)): light or dark
+    by what is behind that very line, so they read whatever the pop-up opens over - a dark
+    program, a white page, or part of each. Without glass from the screen, the mode's own.
+    painter: the one painting the pop-up, or the pop-up itself."""
+    window = painter if isinstance(painter, QWidget) else painter.device()
+    c = colors()
+    lens = None
+    if isinstance(window, QWidget) and window.property(_OWN_WORDS) and _screen_glass(window):
+        lens = _lens_for(window)
+    if lens is None:
+        return Words(c.text, c.dim, c.chip, is_dark())
+    dark = is_dark()
+    fill = _frost_fill(window)
+    r = QRectF(rect)
+    key = (lens.cacheKey(), round(r.x()), round(r.y()), round(r.width()), round(r.height()),
+           fill.rgba(), dark)
+    kept = getattr(window, '_suite_words', None)
+    if kept is None or kept[0] != lens.cacheKey():
+        kept = window._suite_words = (lens.cacheKey(), {})
+    found = kept[1].get(key)
+    if found is not None:
+        return found
+    dpr = lens.devicePixelRatio()
+    part = QRect(round(r.x() * dpr), round(r.y() * dpr), max(1, round(r.width() * dpr)),
+                 max(1, round(r.height() * dpr))).intersected(QRect(0, 0, lens.width(), lens.height()))
+    if part.isEmpty():
+        return Words(c.text, c.dim, c.chip, dark)
+    image = lens.copy(part).toImage().scaled(_WORD_SPOTS, 3, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    a = fill.alphaF()
+    behind = []
+    for y in range(image.height()):
+        for x in range(image.width()):
+            spot = image.pixelColor(x, y)
+            behind.append(QColor(round(spot.red() * (1 - a) + fill.red() * a),
+                                 round(spot.green() * (1 - a) + fill.green() * a),
+                                 round(spot.blue() * (1 - a) + fill.blue() * a)))
+    found = kept[1][key] = _words_for(behind, dark)
+    return found
 
 
 # --------------------------------------------------------------------------- light and shape
