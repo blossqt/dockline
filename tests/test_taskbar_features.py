@@ -19,7 +19,7 @@ from PySide6.QtCore import QRectF                    # noqa: E402
 from PySide6.QtGui import QColor                     # noqa: E402
 from PySide6.QtWidgets import QWidget                # noqa: E402
 
-from dockline import shortcuts, win                    # noqa: E402
+from dockline import ai, shortcuts, win                # noqa: E402
 from dockline.config import Config                     # noqa: E402
 
 APP = QApplication.instance() or QApplication([])
@@ -1184,6 +1184,7 @@ class GlassWordsTests(unittest.TestCase):
 
         class Tile(QWidget):
             def paintEvent(self, _):
+                L.PAINTING = self                       # as the dock's tiles say (widgets.Tile.paintEvent)
                 p = QPainter(self)
                 for name, rect in (('left', QRectF(10, 0, 180, 30)), ('right', QRectF(210, 0, 180, 30)),
                                    ('both', QRectF(100, 0, 200, 30))):
@@ -1192,6 +1193,7 @@ class GlassWordsTests(unittest.TestCase):
                         painted[(name, role)] = L.words_at(p, rect, colour)
                     L.text(p, rect, 'Drizzle', look.c(look.sub), 13)
                 p.end()
+                L.PAINTING = None
 
         tile = Tile(window)
         tile.setGeometry(0, 10, 400, 40)
@@ -1235,6 +1237,32 @@ class GlassWordsTests(unittest.TestCase):
         p.end()
         self.assertEqual(colour.rgba(), look.c(look.text).rgba())
         self.assertIsNone(words)
+
+
+    def test_words_never_ask_the_painter_for_its_device(self):
+        """painter.device() on a widget gave PySide a second wrapper of it, and letting that go broke
+        the real one: the next Python paintEvent crashed Dockline - every AI card opened on the Glass
+        bar in 0.5.45 (the user, 2026-11-30). Only the tile being painted (L.PAINTING) is read."""
+        from PySide6.QtGui import QPainter, QPixmap
+        from dockline import look as L
+        look = L.LOOKS['glass']
+        L.ADAPT = {look.c(look.text).rgba(): 'text', look.c(look.sub).rgba(): 'dim'}
+        self.addCleanup(setattr, L, 'ADAPT', {})
+
+        class Watched(QPainter):
+            def device(self):
+                raise AssertionError('painter.device() asked')
+
+        pixmap = QPixmap(40, 20)
+        p = Watched(pixmap)
+        try:
+            for colour in (look.c(look.text), look.c(look.sub)):
+                shade, words = L.words_at(p, QRectF(0, 0, 40, 20), colour)    # a card's ring, not a tile
+                self.assertEqual(shade.rgba(), colour.rgba())
+                self.assertIsNone(words)
+                L.text(p, QRectF(0, 0, 40, 20), 'Weekly', colour, 12)
+        finally:
+            QPainter.end(p)
 
 
 class TrayButtonTests(unittest.TestCase):
@@ -2565,6 +2593,128 @@ class AIUsageTests(Temp):
             QApplication.processEvents()
         finally:
             motion.on = real_motion
+
+    def test_open_card_survives_readings_changing_shape_over_and_over(self):
+        """Antigravity at work re-reads Gemini every few seconds; each time the reading's shape
+        changed (connected, an error, more windows) the open card rebuilt its rows, and the old
+        rows were freed at once, outside Qt (the user, 2026-11-30: Dockline crashed on opening the
+        AI card with Antigravity running). Old rows now stay in the card until Qt deletes them."""
+        import time
+        import shiboken6
+        from PySide6.QtWidgets import QApplication
+        from dockline import motion, suitesettings
+        from dockline.card import Card
+        from dockline.dock import Dock
+
+        real_motion = motion.on
+        motion.on = lambda: False
+        try:
+            cfg = Config(None)
+            cfg['widgets'] = ['ai_limits', 'gemini']
+            dock = Dock(cfg, testing=True)
+            dock.testing = False
+            dock.ai.stop()
+            dock.ai.testing = False
+            soon = time.time() + 3600
+            shapes = [
+                {'connected': True, 'signed_in': True, 'plan': 'Antigravity', 'updated_at': time.time(), 'error': '',
+                 'windows': [{'key': 'session', 'label': 'Session', 'used': 30.0, 'resets_at': soon}],
+                 'estimate': {'session': 1.25}, 'estimate_source': 'Antigravity'},
+                {'connected': False, 'signed_in': True, 'plan': '', 'windows': [], 'updated_at': None,
+                 'error': 'Rate-limited.'},
+                {'connected': True, 'signed_in': True, 'plan': 'Antigravity', 'updated_at': time.time(),
+                 'error': ai.READ_FAILED,
+                 'windows': [{'key': 'session', 'label': 'Session', 'used': 31.0, 'resets_at': soon},
+                             {'key': 'weekly', 'label': 'Weekly', 'used': 12.0, 'resets_at': soon + 86400}]},
+            ]
+            for tile_id in ('ai_limits', 'gemini'):
+                tile = next(t for t in dock.tiles if t.ID == tile_id)
+                dock.ai.latest = {p: ai._empty_state(False) for p in ai.PROVIDERS}
+                dock.ai.latest['gemini'] = shapes[0]
+                Card.closed_at = 0.0
+                tile.click(tile.rect().center())
+                card = tile.card
+                self.assertIsNotNone(card, tile_id)
+                host = tile._providers_box.parentWidget()
+                old_rows = []
+                for turn in range(30):
+                    old_rows += [host.layout().itemAt(i).widget() for i in range(host.layout().count())]
+                    dock.ai.latest = {**dock.ai.latest, 'gemini': shapes[turn % len(shapes)]}
+                    dock.ai.changed.emit(dict(dock.ai.latest))
+                    tile._tick_open_card()
+                    for row in old_rows:
+                        if shiboken6.isValid(row):     # never a window of its own on the way out
+                            self.assertFalse(row.isWindow(), tile_id)
+                    QApplication.processEvents()
+                self.assertTrue(shiboken6.isValid(card), tile_id)
+                self.assertTrue(card.isVisible(), tile_id)
+                self.assertEqual(suitesettings.misaligned(card), [], tile_id)
+                card.close()
+                QApplication.processEvents()
+            dock.testing = True
+            dock.close()
+            dock.deleteLater()
+            QApplication.processEvents()
+        finally:
+            motion.on = real_motion
+
+    def test_one_service_failing_keeps_the_others(self):
+        import time
+        cfg = Config(None)
+        coord = ai.AIUsage(cfg, testing=False, home=self.folder)
+        soon = time.time() + 3600
+        good = {'connected': True, 'signed_in': True, 'plan': 'Pro', 'updated_at': time.time(), 'error': '',
+                'windows': [{'key': 'session', 'label': 'Session', 'used': 10.0, 'resets_at': soon}]}
+        real = dict(ai.FETCHERS)
+        calls = {'n': 0}
+
+        def gemini(**_):
+            calls['n'] += 1
+            if calls['n'] > 1:
+                raise ValueError('half-written transcript')
+            return dict(good)
+
+        try:
+            ai.FETCHERS.update(claude=lambda **_: dict(good), chatgpt=lambda **_: None, gemini=gemini)
+            first = coord.refresh_sync()
+            self.assertTrue(first['gemini']['connected'])
+            self.assertFalse(first['chatgpt']['connected'])
+            self.assertEqual(first['chatgpt']['error'], ai.READ_FAILED)
+            second = coord.refresh_sync()
+            self.assertTrue(second['claude']['connected'])
+            self.assertTrue(second['gemini']['connected'])            # the last reading is kept
+            self.assertEqual(second['gemini']['error'], ai.READ_FAILED)
+        finally:
+            ai.FETCHERS.clear()
+            ai.FETCHERS.update(real)
+            coord.stop()
+
+    def test_credentials_and_folders_read_from_two_threads_at_once(self):
+        """The poller's thread and the dock's both read the saved sign-ins and scan the CLIs'
+        folders; with Antigravity busy they did so at the same moment."""
+        import threading
+        cfg = Config(None)
+        coord = ai.AIUsage(cfg, testing=False, home=self.folder)
+        (self.folder / '.gemini' / 'antigravity-cli' / 'brain' / 'a' / '.system_generated' / 'logs').mkdir(parents=True)
+        errors = []
+
+        def hammer():
+            try:
+                for _ in range(40):
+                    ai.read_windows_gemini_credentials()
+                    coord._scan_local_state()
+                    coord._save_cache()
+            except Exception as error:             # noqa: BLE001
+                errors.append(error)
+
+        threads = [threading.Thread(target=hammer) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        coord.stop()
+        self.assertEqual(errors, [])
+        self.assertFalse(any(thread.is_alive() for thread in threads))
 
     def test_gemini_weekly_summary_and_circular_card_gauges(self):
         from PySide6.QtCore import QRectF

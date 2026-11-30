@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from ctypes import wintypes
@@ -312,21 +313,42 @@ def read_windows_gemini_credentials() -> list[tuple[str, str, float | None, floa
     """
     if os.name != 'nt':
         return []
-    advapi32 = ctypes.windll.advapi32
-    advapi32.CredReadW.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
-                                   ctypes.POINTER(ctypes.POINTER(_CREDENTIALW))]
-    advapi32.CredReadW.restype = wintypes.BOOL
-    advapi32.CredEnumerateW.argtypes = [wintypes.LPWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
-                                        ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(_CREDENTIALW)))]
-    advapi32.CredEnumerateW.restype = wintypes.BOOL
-    advapi32.CredFree.argtypes = [ctypes.c_void_p]
+    # One reader at a time: the dock's own thread (watching for a fresh sign-in) and the poller's
+    # (fetching) both read here, and with Antigravity busy they did so at once. They used to set the
+    # shared ctypes.windll function's argtypes on every call, which frees the old ones while the other
+    # thread's call may still be using them - a native crash, no traceback.
+    with _CRED_LOCK:
+        return _read_windows_gemini_credentials(_credential_api())
 
+
+_CRED_LOCK = threading.Lock()
+_cred_api = None
+
+
+def _credential_api():
+    """advapi32's credential calls, typed once, on Dockline's own handle (not the shared ctypes.windll)."""
+    global _cred_api
+    if _cred_api is None:
+        advapi32 = ctypes.WinDLL('advapi32')
+        advapi32.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                       ctypes.POINTER(ctypes.POINTER(_CREDENTIALW))]
+        advapi32.CredReadW.restype = wintypes.BOOL
+        advapi32.CredEnumerateW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                            ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(_CREDENTIALW)))]
+        advapi32.CredEnumerateW.restype = wintypes.BOOL
+        advapi32.CredFree.argtypes = [ctypes.c_void_p]
+        advapi32.CredFree.restype = None
+        _cred_api = advapi32
+    return _cred_api
+
+
+def _read_windows_gemini_credentials(advapi32) -> list[tuple[str, str, float | None, float]]:
     found: list[tuple[str, str, float | None, float]] = []
     seen_targets: set[str] = set()
 
     def inspect(cred: _CREDENTIALW) -> None:
         target = str(cred.TargetName or '')
-        if not target or target in seen_targets or cred.CredentialBlobSize <= 0:
+        if not target or target in seen_targets or cred.CredentialBlobSize <= 0 or not cred.CredentialBlob:
             return
         seen_targets.add(target)
         raw = bytes(cred.CredentialBlob[:cred.CredentialBlobSize])
@@ -339,7 +361,7 @@ def read_windows_gemini_credentials() -> list[tuple[str, str, float | None, floa
 
     for name in GEMINI_CRED_TARGETS:
         ptr = ctypes.POINTER(_CREDENTIALW)()
-        if advapi32.CredReadW(name, 1, 0, ctypes.byref(ptr)):
+        if advapi32.CredReadW(name, 1, 0, ctypes.byref(ptr)) and ptr:
             try:
                 inspect(ptr.contents)
             finally:
@@ -348,10 +370,11 @@ def read_windows_gemini_credentials() -> list[tuple[str, str, float | None, floa
     for pattern in ('gemini*', '*gemini-cli*'):
         count = wintypes.DWORD(0)
         arr = ctypes.POINTER(ctypes.POINTER(_CREDENTIALW))()
-        if advapi32.CredEnumerateW(pattern, 0, ctypes.byref(count), ctypes.byref(arr)):
+        if advapi32.CredEnumerateW(pattern, 0, ctypes.byref(count), ctypes.byref(arr)) and arr:
             try:
                 for i in range(count.value):
-                    inspect(arr[i].contents)
+                    if arr[i]:
+                        inspect(arr[i].contents)
             finally:
                 advapi32.CredFree(arr)
 
@@ -532,6 +555,9 @@ def _claude_sign_in(path: Path) -> tuple[str, str, float | None] | None:
     except (TypeError, ValueError):
         expires = None
     return str(oauth.get('accessToken') or ''), str(oauth.get('subscriptionType') or '').strip(), expires
+
+
+READ_FAILED = 'Could not read the latest usage. Trying again shortly.'
 
 
 def _empty_state(signed_in: bool = False, error: str = '') -> dict:
@@ -1583,6 +1609,9 @@ class AIUsage(QObject):
         self.home = home
         self.opener = opener
         self._lock = threading.Lock()
+        # The poller's thread and the dock's both scan the CLIs' folders and write the cache; with
+        # Antigravity busy they overlapped, each changing what the other was reading.
+        self._scan_lock = threading.RLock()
         self._busy = False
         self._queued_force = False
         self._queued_providers: set[str] = set()
@@ -1661,6 +1690,10 @@ class AIUsage(QObject):
     def _save_cache(self) -> None:
         if self.testing:
             return
+        with self._scan_lock:
+            self._write_cache()
+
+    def _write_cache(self) -> None:
         out = {}
         for provider, state in self.latest.items():
             if state.get('connected') and state.get('windows'):
@@ -1680,6 +1713,10 @@ class AIUsage(QObject):
 
     def _scan_local_state(self, mono: float | None = None) -> tuple[dict[str, float], dict[str, float], list[str]]:
         """Inspect credential files and recent local CLI session logs in sub-millisecond bounded time."""
+        with self._scan_lock:
+            return self._scan_local_state_now(mono)
+
+    def _scan_local_state_now(self, mono: float | None = None) -> tuple[dict[str, float], dict[str, float], list[str]]:
         now_m = time.monotonic() if mono is None else mono
         creds: dict[str, float] = {}
         acts: dict[str, float] = {}
@@ -2095,6 +2132,8 @@ class AIUsage(QObject):
             previous = self.latest.get(provider) or _empty_state(False)
             try:
                 fresh = FETCHERS[provider](home=self.home, opener=self.opener)
+                if not isinstance(fresh, dict):
+                    raise TypeError(f'{provider} gave {type(fresh).__name__}')
             except _RateLimited as exc:
                 wait = exc.retry_after if exc.retry_after is not None else RATE_LIMIT_WAIT
                 self._backoff_until[provider] = mono + wait
@@ -2103,6 +2142,11 @@ class AIUsage(QObject):
                     updated[provider] = {**previous, 'error': RATE_LIMITED if old else ''}
                 else:
                     updated[provider] = _empty_state(True, 'Rate-limited.')
+                continue
+            except Exception:                   # one service's surprise must not cost the others theirs
+                traceback.print_exc()
+                updated[provider] = ({**previous, 'error': READ_FAILED} if previous.get('connected')
+                                     and previous.get('windows') else _empty_state(True, READ_FAILED))
                 continue
             if not fresh.get('connected') and fresh.get('signed_in') and previous.get('connected') \
                     and previous.get('windows'):
