@@ -3020,5 +3020,57 @@ class CentredTextTests(Temp):
             dock.deleteLater()
 
 
+class PlacementTests(Temp):
+    """Where the bar goes with auto-hide off. The user's second display (2026-11-30) is 1920x1200 at
+    125%, left of and lower than the 100% main one: Windows puts it at (-1920, 719); Qt, keeping the
+    corner and scaling the size, at (-1920, 719, 1536x960)."""
+
+    def test_second_display_in_windows_pixels(self):
+        from PySide6.QtCore import QRect
+        from dockline.dock import physical_screen, to_logical
+        g = QRect(-1920, 719, 1536, 960)
+        self.assertEqual(physical_screen(g, 1.25), (-1920, 719, 0, 1919))
+        given = physical_screen(g, 1.25, ((-1920, 719, 0, 1919), (-1920, 719, 0, 1919)))
+        self.assertEqual(given, (-1920, 719, 0, 1919))
+        band = to_logical((-1920, 1919 - 65, 0, 1919), g, given, 1.25)    # a 52 px band, at 125%
+        self.assertEqual(band, QRect(-1920, 719 + 908, 1536, 52))
+        self.assertEqual(band.bottom(), g.bottom())                      # on the display's own bottom
+
+    def test_main_display_unchanged(self):
+        from PySide6.QtCore import QRect
+        from dockline.dock import physical_screen, to_logical
+        g = QRect(0, 0, 1920, 1080)
+        self.assertEqual(physical_screen(g, 1.0), (0, 0, 1920, 1080))
+        self.assertEqual(to_logical((0, 1028, 1920, 1080), g, (0, 0, 1920, 1080), 1.0), QRect(0, 1028, 1920, 52))
+
+    def test_docked_bar_fills_the_band_with_its_widgets_in_the_middle(self):
+        from PySide6.QtCore import QRect
+        from dockline import look as L
+        from dockline.dock import Dock
+        cfg = Config(None)
+        cfg['widgets'] = ['start', 'apps', 'clock']
+        dock = Dock(cfg, testing=True)
+        try:
+            dock.docked = lambda: True
+            band = QRect(0, 1028, 1920, dock.bar_height)
+            target = dock.compact(band)
+            self.assertEqual(target, band)
+            side = dock.sides_for(target.width())
+            dock.set_sides(side)
+            dock.setGeometry(target)
+            dock.relayout()
+            left = min(t.geometry().left() for t in dock.tiles)
+            right = max(t.geometry().right() for t in dock.tiles)
+            self.assertLessEqual(abs(left - (target.width() - 1 - right)), 2)
+            self.assertGreater(side, L.GAP)
+            dock.docked = lambda: False                                    # auto-hide again: a pill
+            pill = dock.compact(QRect(0, 1016, 1920, dock.bar_height + 2 * L.MARGIN))
+            self.assertLess(pill.width(), 1920)
+            self.assertEqual(dock.row.contentsMargins().left(), L.GAP)
+        finally:
+            dock.close()
+            dock.deleteLater()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -952,6 +952,28 @@ class _MonitorInfoEx(ctypes.Structure):
                 ('dwFlags', wintypes.DWORD), ('szDevice', ctypes.c_wchar * 32)]
 
 
+MONITORENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+                                     wintypes.LPARAM)
+user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), MONITORENUMPROC, wintypes.LPARAM]
+
+
+def monitors() -> dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]]:
+    """Every display by Windows' device name (as Qt names its screens): its whole area and its work
+    area, in Windows' own pixels (left, top, right, bottom)."""
+    found = {}
+
+    def each(monitor, _dc, _rect, _):
+        info = _MonitorInfoEx()
+        info.cbSize = ctypes.sizeof(info)
+        if user32.GetMonitorInfoW(monitor, ctypes.cast(ctypes.pointer(info), ctypes.POINTER(_MonitorInfo))):
+            m, w = info.rcMonitor, info.rcWork
+            found[info.szDevice] = ((m.left, m.top, m.right, m.bottom), (w.left, w.top, w.right, w.bottom))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(each), 0)
+    return found
+
+
 def monitor_name(hwnd) -> str:
     """The display a window is on, by Windows' device name (as Qt names its screens)."""
     monitor = user32.MonitorFromWindow(hwnd, 2)

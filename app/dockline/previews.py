@@ -95,8 +95,8 @@ class PeekLayer(QWidget):
         for candidate in QGuiApplication.screens():         # the screen holding the window's middle
             g = candidate.geometry()
             ratio = candidate.devicePixelRatio()
-            physical = QRect(round(g.x() * ratio), round(g.y() * ratio), round(g.width() * ratio),
-                             round(g.height() * ratio))
+            physical = QRect(g.x(), g.y(), round(g.width() * ratio),     # Qt keeps the corner in
+                             round(g.height() * ratio))                     # Windows' pixels (dock.physical_screen)
             if physical.contains(middle):
                 screen = candidate
         screen = screen or QGuiApplication.primaryScreen()
