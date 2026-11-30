@@ -173,13 +173,17 @@ class Veil(QObject):
         centre = anchor.mapToGlobal(QPoint(anchor.width() // 2, 0))
         dock_top = self.dock.mapToGlobal(QPoint(0, 0)).y()
         g = screen.geometry()
-        x = round(centre.x() * ratio - width / 2)
-        x = max(round(g.left() * ratio) + 8, min(x, round((g.left() + g.width()) * ratio) - width - 8))
+
+        def px(v, corner):                     # Qt's to Windows' pixels: the display's corner is kept
+            return round(corner + (v - corner) * ratio)
+
+        x = px(centre.x(), g.left()) - round(width / 2)
+        x = max(g.left() + 8, min(x, px(g.left() + g.width(), g.left()) - width - 8))
         gap = round(10 * ratio)
         if self.dock.edge == 'top':
-            y = round((dock_top + self.dock.height()) * ratio) + gap
+            y = px(dock_top + self.dock.height(), g.top()) + gap
         else:
-            y = round(dock_top * ratio) - height - gap
+            y = px(dock_top, g.top()) - height - gap
         return x, y
 
     def place_panel(self, panel: int) -> None:
