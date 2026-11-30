@@ -194,9 +194,20 @@ class Tile(QWidget):
         return rolls[key]
 
     # -- helpers
+    _card_look = None          # while a click builds a card: the look it opens in (click_now)
+
     @property
     def look(self) -> L.Look:
-        return self.dock.look
+        return self._card_look or self.dock.look
+
+    def click_now(self, pos) -> None:
+        """A click: what it opens is built in the look its card takes over what is behind it
+        (Dock.card_look), the card and everything in it alike."""
+        self._card_look = self.dock.card_look(self)
+        try:
+            self.click(pos)
+        finally:
+            self._card_look = None
 
     def sizes(self) -> tuple[int, int]:
         return L.TEXT[self.dock.cfg['size']]
@@ -392,7 +403,7 @@ class Tile(QWidget):
                 if self.badge_rect().adjusted(-4, -4, 4, 4).contains(pos):
                     self.dock.remove_widget(self.ID)
             else:
-                self.click(pos)
+                self.click_now(pos)
         self._press = None
 
     def wheelEvent(self, event):
@@ -1286,7 +1297,7 @@ class AppsTile(Tile):
                 if self.badge_rect().adjusted(-4, -4, 4, 4).contains(pos):
                     self.dock.remove_widget(self.ID)
             else:
-                self.click(pos)
+                self.click_now(pos)
         self._press = None
 
     def leaveEvent(self, event):
