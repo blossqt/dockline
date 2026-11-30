@@ -29,7 +29,7 @@ class Card(QWidget):
     def __init__(self, tile, content: QWidget, width: int = 300):
         super().__init__(None, Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.tile = tile
-        self.look = tile.dock.look
+        self.look = tile.look                  # the card's own on the Glass bar (Tile.click_now, Dock.card_look)
         self.backdrop = None                   # the Glass style: the screen behind, blurred (look.frosted_behind)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet(L.card_css(self.look))
@@ -58,7 +58,7 @@ class Card(QWidget):
             return
         if self.look.glass:                  # the dock's clear glass, over the screen behind blurred
             pane = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-            fill = self.tile.dock.panel_fill()
+            fill = self.tile.dock.panel_fill(self.look)
             L.paint_backdrop(painter, pane, GLASS_RADIUS, self.backdrop)
             L.paint_clear_glass(painter, pane, GLASS_RADIUS, fill, self.look.dark, self.tint(fill))
             return

@@ -3100,5 +3100,31 @@ class InkTests(Temp):
             L.ADAPT, L._words_behind = saved
 
 
+class CardLookTests(Temp):
+    """A card opened from the Glass bar takes the glass that suits what is behind it, and is built
+    in that look throughout (the user, 2026-11-30: white pages beside a dark bar)."""
+
+    def test_a_click_builds_its_card_in_the_card_look(self):
+        from dockline import look as L
+        from dockline.dock import Dock
+        cfg = Config(None)
+        cfg['widgets'] = ['start', 'clock']
+        dock = Dock(cfg, testing=True)
+        try:
+            tile = dock.tiles[-1]
+            seen = []
+            tile.click = lambda pos: seen.append(tile.look)
+            dock.card_look = lambda t: L.LOOKS['glass']
+            tile.click_now(None)
+            self.assertIs(seen[0], L.LOOKS['glass'])
+            self.assertIs(tile.look, dock.look, 'the bar itself keeps its own look')
+            dark = dock.panel_fill(L.LOOKS['glass'])
+            light = dock.panel_fill(L.LOOKS['glass_light'])
+            self.assertEqual((dark.red(), light.red()), (0, 255), 'black tint on the dark glass, white on the light')
+        finally:
+            dock.close()
+            dock.deleteLater()
+
+
 if __name__ == '__main__':
     unittest.main()

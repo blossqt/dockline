@@ -30,6 +30,8 @@ ALERT_SLIDE = 0.22    # s the dock takes to come in
 NOTICE_GAP = 60.0     # s: at most one notification brings the dock out in this time
 SHELL_GONE_MOST = 0.5  # s waited at most for Start or Search to be hidden before a card or menu opens
 SHELL_FADE_MS = 200   # and then for its slide-away (about 165 ms here)
+CARD_LOOK_SIDE = 300  # px of screen looked at where a card opens, to pick its glass (card_look)
+CARD_LOOK_LIGHT = 0.5  # lighter than this behind: the light glass
 ABOVE_BAR = 8         # px between the bar and a menu or card opened from it
 PEEK_MS = 60          # ms between looks at the pointer (auto-hide), near the edge or with the dock out
 PEEK_FAR_MS = 120     # and while it is tucked away, with the pointer further than PEEK_FAR px from the edge
@@ -537,10 +539,10 @@ class Dock(QWidget):
 
         self._fit = motion.run(self, motion.OPEN_MS, step, done)
 
-    def glass_fill(self) -> QColor:
+    def glass_fill(self, look: L.Look | None = None) -> QColor:
         """The Glass style's tint: the suite's frosted one (black on dark, white on light), as clear as
-        Hanami's Settings > Appearance > Glass says."""
-        look = self.look
+        Hanami's Settings > Appearance > Glass says - of the bar's look, or a card's (card_look)."""
+        look = look or self.look
         if not look.glass:
             return look.c(look.bar)
         tint = QColor(0, 0, 0) if look.dark else QColor(255, 255, 255)
@@ -611,10 +613,35 @@ class Dock(QWidget):
                 return True
         return False
 
-    def panel_fill(self) -> QColor:
-        """Cards and menus: the dock's own tint, a touch more of it for what is read."""
-        fill = self.glass_fill()
-        if self.look.glass:
+    def card_look(self, tile) -> L.Look | None:
+        """The look a card opened from tile takes on the Glass bar: the dark glass over what is dark
+        behind where it opens, the light one over what is light - as the bar's own words do - so it
+        sits with the bar. A light card thickened to stay readable over a dark program came out a
+        milky white beside the dark bar (the user, 2026-11-30: "why are all the pages white while
+        the taskbar is that color"). None (the bar's own look) off the Glass style."""
+        if self.testing or not self.look.glass or not tile.isVisible():
+            return None
+        screen = self.screen() or self.target_screen
+        g = screen.geometry()
+        middle = tile.mapToGlobal(QPoint(tile.width() // 2, 0)).x()
+        top = self.mapToGlobal(QPoint(0, 0)).y()
+        area = QRect(middle - CARD_LOOK_SIDE // 2, top - CARD_LOOK_SIDE if self.edge != 'top' else top + self.height(),
+                     CARD_LOOK_SIDE, CARD_LOOK_SIDE).intersected(g)
+        if area.isEmpty():
+            return None
+        shot = screen.grabWindow(0, area.x() - g.x(), area.y() - g.y(), area.width(), area.height()).toImage()
+        if shot.isNull():
+            return None
+        small = shot.scaled(8, 8, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        spots = [small.pixelColor(x, y) for x in range(8) for y in range(8)]
+        light = sum(0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF() for c in spots) / len(spots)
+        return L.LOOKS['glass' if light < CARD_LOOK_LIGHT else 'glass_light']
+
+    def panel_fill(self, look: L.Look | None = None) -> QColor:
+        """Cards and menus: the dock's own tint (or a card's look's), a touch more of it for what is read."""
+        look = look or self.look
+        fill = self.glass_fill(look)
+        if look.glass:
             fill.setAlpha(min(255, fill.alpha() + 25))
         return fill
 
