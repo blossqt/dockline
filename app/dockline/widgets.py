@@ -3675,12 +3675,14 @@ class _AITile(Tile):
     def _populate_provider_rows(self, providers: tuple[str, ...]) -> None:
         if self._providers_box is None:
             return
+        # Old rows are hidden and left to Qt to delete later, still inside the card. Taken out with
+        # setParent(None) they became Python's, and were freed at once - mid-event when the readings
+        # changed shape while the card was open (Antigravity at work re-reads Gemini every few seconds).
         while self._providers_box.count():
             item = self._providers_box.takeAt(0)
             old_w = item.widget()
             if old_w is not None:
                 old_w.hide()
-                old_w.setParent(None)
                 old_w.deleteLater()
         self._card_rows = []
         snap = self.snapshot()
