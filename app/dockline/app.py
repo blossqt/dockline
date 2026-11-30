@@ -123,9 +123,6 @@ def main(argv: list[str]) -> int:
     if '--render' in argv:
         return _render(Path(argv[argv.index('--render') + 1]), False)
 
-    from . import suitelog
-    suitelog.start('Dockline')                  # a native crash leaves every thread's stack in dockline.log
-
     from PySide6.QtCore import Qt
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import QApplication
