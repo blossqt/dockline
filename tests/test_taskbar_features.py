@@ -15,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 
 from PySide6.QtCore import QMimeData, QUrl            # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel    # noqa: E402
+from PySide6.QtCore import QRectF                    # noqa: E402
+from PySide6.QtGui import QColor                     # noqa: E402
+from PySide6.QtWidgets import QWidget                # noqa: E402
 
 from dockline import shortcuts, win                    # noqa: E402
 from dockline.config import Config                     # noqa: E402
@@ -1146,6 +1149,92 @@ class StyleTests(unittest.TestCase):
                 css = L.settings_css(L.LOOKS[name], opacity)
                 for alpha in re.findall(r'rgba\(\d+,\s*\d+,\s*\d+,\s*(\d+)\)', css):
                     self.assertLessEqual(int(alpha), 255, (name, opacity))
+
+
+class GlassWordsTests(unittest.TestCase):
+    """On the Glass bar the words change colour to read over what is behind them (look.words_at), as
+    Keytap's pop-up's do, and the glass keeps its own tint (2026-11-30: the weather's "Drizzle" and
+    the date were faint on the bar)."""
+
+    def bar(self, left: QColor, right: QColor):
+        """A frosted window, half over left and half over right, with a tile in it painting the dark
+        Glass look's main and dim text over each half."""
+        from PySide6.QtCore import QPoint, QRectF
+        from PySide6.QtGui import QImage, QPainter, QPixmap
+        from PySide6.QtWidgets import QWidget
+        from dockline import look as L, suitetheme as theme
+        look = L.LOOKS['glass']
+        L.ADAPT = {look.c(look.text).rgba(): 'text', look.c(look.sub).rgba(): 'dim'}
+        self.addCleanup(setattr, L, 'ADAPT', {})
+        saved = theme._glass
+        theme._glass = True
+        self.addCleanup(setattr, theme, '_glass', saved)
+        window = QWidget()
+        window.resize(400, 60)
+        window.setProperty(theme._FROSTED, True)
+        window.setProperty(theme._OWN_WORDS, True)
+        image = QImage(400, 60, QImage.Format_RGB32)
+        image.fill(left)
+        for y in range(60):
+            for x in range(200, 400):
+                image.setPixelColor(x, y, right)
+        window._suite_shot = QPixmap.fromImage(image)
+        window._suite_shot_at = window.mapToGlobal(QPoint(0, 0))
+        painted = {}
+
+        class Tile(QWidget):
+            def paintEvent(self, _):
+                p = QPainter(self)
+                for name, rect in (('left', QRectF(10, 0, 180, 30)), ('right', QRectF(210, 0, 180, 30)),
+                                   ('both', QRectF(100, 0, 200, 30))):
+                    for role, colour in (('text', look.c(look.text)), ('dim', look.c(look.sub)),
+                                         ('chip', L.on_chip(look))):
+                        painted[(name, role)] = L.words_at(p, rect, colour)
+                    L.text(p, rect, 'Drizzle', look.c(look.sub), 13)
+                p.end()
+
+        tile = Tile(window)
+        tile.setGeometry(0, 10, 400, 40)
+        canvas = QPixmap(400, 60)
+        window.render(canvas)
+        painted['fill'] = theme._frost_fill(window)                     # the glass's own tint, kept as it is
+        window.deleteLater()
+        return painted
+
+    def test_words_take_the_colour_that_reads_over_what_is_behind(self):
+        from dockline import suitetheme as theme
+        painted = self.bar(QColor(250, 250, 250), QColor(12, 12, 16))
+        fill = painted['fill']
+        for side, light in (('left', False), ('right', True)):
+            text, words = painted[(side, 'text')]
+            dim, _ = painted[(side, 'dim')]
+            self.assertIsNotNone(words)
+            self.assertEqual(words.light, light, side)
+            behind = QColor(250, 250, 250) if side == 'left' else QColor(12, 12, 16)
+            a = fill.alphaF()
+            glass = QColor(round(behind.red() * (1 - a) + fill.red() * a), round(behind.green() * (1 - a) + fill.green() * a),
+                           round(behind.blue() * (1 - a) + fill.blue() * a))
+            self.assertGreaterEqual(theme._contrast(theme._relative(text), theme._relative(glass)), theme.WORDS_READ)
+            self.assertGreaterEqual(theme._contrast(theme._relative(dim), theme._relative(glass)), theme.DIM_READ)
+            self.assertNotEqual(dim.rgb(), text.rgb())                                  # still plainly the lesser line
+            self.assertEqual(dim.alpha(), 255)                                          # solid, not see-through white
+        self.assertIsNotNone(painted[('both', 'text')][1].halo)                         # over both: a thin outline
+        self.assertIsNone(painted[('left', 'text')][1].halo)                            # over one: none
+        chip, words = painted[('left', 'chip')]
+        self.assertIsNone(words)                                                        # other colours stay as they are
+
+    def test_off_the_glass_bar_colours_stay(self):
+        from dockline import look as L
+        from PySide6.QtGui import QPainter, QPixmap
+        look = L.LOOKS['glass']
+        L.ADAPT = {look.c(look.text).rgba(): 'text'}
+        self.addCleanup(setattr, L, 'ADAPT', {})
+        pixmap = QPixmap(20, 20)
+        p = QPainter(pixmap)
+        colour, words = L.words_at(p, QRectF(0, 0, 20, 20), look.c(look.text))
+        p.end()
+        self.assertEqual(colour.rgba(), look.c(look.text).rgba())
+        self.assertIsNone(words)
 
 
 class TrayButtonTests(unittest.TestCase):

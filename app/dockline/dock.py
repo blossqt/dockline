@@ -122,7 +122,9 @@ class Dock(QWidget):
             # kept up as every suite pop-up's is), under the suite's tint - and as see-through as
             # Hanami's Settings > Appearance > Glass says, followed within seconds.
             self.own_corners = True          # its 14 px corners are its own, not Windows' 8 (glassfix)
-            theme.frost(self, fade=False)
+            # Its words change colour to read over what is behind (look.words_at), as Keytap's
+            # pop-up's do, rather than the glass thickening under them.
+            theme.frost(self, fade=False, own_words=True)
             theme.on_restyle(lambda: self.changed_here('opacity'))
         self.target_screen = screen or QGuiApplication.primaryScreen()
         self._screen_connected = False
@@ -259,6 +261,8 @@ class Dock(QWidget):
         """Take up the settings: look, size, widgets, place."""
         look = self.look
         L.HALO = QColor(0, 0, 0, 110) if look.glass and look.dark else None   # a soft shadow under light text
+        # on the glass bar, its text and dim colours read over what is behind (look.words_at)
+        L.ADAPT = {look.c(look.text).rgba(): 'text', look.c(look.sub).rgba(): 'dim'} if look.glass else {}
         self.setFixedHeight(self.bar_height)
         self.rebuild()
         self.glass()
