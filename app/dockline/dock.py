@@ -36,6 +36,7 @@ ABOVE_BAR = 8         # px between the bar and a menu or card opened from it
 PEEK_MS = 60          # ms between looks at the pointer (auto-hide), near the edge or with the dock out
 PEEK_FAR_MS = 120     # and while it is tucked away, with the pointer further than PEEK_FAR px from the edge
 PEEK_FAR = 240
+FULL_LOOK_S = 0.5     # s between a docked bar's own looks for a full-screen app on its display
 ARRIVE_FIRST_MS = 450  # ms a docked bar waits at start for the hidden Windows taskbar to slide away
 WM_QUERYENDSESSION, WM_DISPLAYCHANGE = 0x11, 0x7E
 
@@ -706,6 +707,17 @@ class Dock(QWidget):
 
     # ------------------------------------------------------------ full-screen apps
 
+    def watch_full_screen(self) -> None:
+        """Docked, the bar looks for a full-screen app on its display twice a second itself, as well as
+        when Windows says one came (ABN_FULLSCREENAPP): that notice does not always come - a video put
+        full screen in a browser - on the main display or the others."""
+        now = time.monotonic()
+        if self.full_screen or not self.isVisible() or now - getattr(self, '_full_looked', 0.0) < FULL_LOOK_S:
+            return
+        self._full_looked = now
+        if win.full_screen_in_front(os.getpid(), self.device or None):
+            self.check_full_screen()
+
     def check_full_screen(self) -> None:
         """Hide for a full-screen app on the dock's screen, and come back once it is gone. Windows'
         own notice is only a hint: it also fires for the desktop itself, which hid the dock for good."""
@@ -852,6 +864,7 @@ class Dock(QWidget):
                     tile.check_pointer(QCursor.pos())
         if not self.autohide():
             self.keep_in_place()
+            self.watch_full_screen()
             if self.tucked:
                 self.tucked = False
                 self.slide(True)
