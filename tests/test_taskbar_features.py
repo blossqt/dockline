@@ -1392,12 +1392,17 @@ class WindowsTests(unittest.TestCase):
             self.assertEqual(presses, [(win.VK_ESCAPE,)])
 
     def test_maximised_window_is_not_full_screen(self):
-        real_zoomed = win.user32.IsZoomed
-        try:
-            win.user32.IsZoomed = lambda hwnd: True
-            self.assertFalse(win.full_screen_in_front(os.getpid() + 1))
-        finally:
-            win.user32.IsZoomed = real_zoomed
+        # Worked out from the window and display alone: the real foreground window (a game H was
+        # playing) once decided this test.
+        whole, free, docked = (0, 0, 1920, 1080), (0, 0, 1920, 1080), (0, 0, 1920, 1028)
+        bare, titled = 0x16000000, 0x16CF0000                 # WS_POPUP-like; WS_OVERLAPPEDWINDOW
+        self.assertFalse(win.covers_display(bare, True, whole, whole, free), 'maximised Discord, nothing kept')
+        self.assertTrue(win.covers_display(bare, True, whole, whole, docked), 'Edge video full screen, bar docked')
+        self.assertFalse(win.covers_display(titled, True, docked, whole, docked), 'a maximised window')
+        self.assertTrue(win.covers_display(bare, False, whole, whole, docked), 'a game')
+        self.assertTrue(win.covers_display(bare, False, (-1920, 719, 0, 1919), (-1920, 719, 0, 1919),
+                                           (-1920, 719, 0, 1854)), 'on the second display')
+        self.assertFalse(win.covers_display(bare, False, (0, 0, 800, 600), whole, docked), 'a small pop-up')
 
 
 class NoticesTests(Temp):
