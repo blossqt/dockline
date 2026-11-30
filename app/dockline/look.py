@@ -130,6 +130,56 @@ def _halo(painter: QPainter, rect: QRectF, flags, value: str) -> None:
     painter.setPen(pen)
 
 
+# On the Glass style's bar, words take a colour that reads over what is behind that very spot
+# (suitetheme.words), as Keytap's pop-up's do, and the glass keeps its own tint: the look's text
+# colour becomes light or dark words, its dim colour (the weather's "Drizzle", the date) a dim line
+# that still reads, with a thin outline only where a line sits over light and dark at once. Set by
+# the dock: {the look's text colour: 'text', its dim colour: 'dim'}; empty for the solid looks.
+ADAPT: dict = {}
+
+
+def words_at(painter: QPainter, rect: QRectF, color: QColor):
+    """The colour words in color take at rect, and suitetheme.Words for their outline - or color as
+    it is, and None, off the glass bar (a card, a menu, a solid look) or for any other colour (a chip's,
+    the accent)."""
+    role = ADAPT.get(QColor(color).rgba()) if ADAPT else None
+    if role is None:
+        return color, None
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QWidget
+    from . import suitetheme
+    device = painter.device()
+    if not isinstance(device, QWidget):
+        return color, None
+    window = device.window()
+    if not window.property(suitetheme._OWN_WORDS) or getattr(window, '_suite_shot', None) is None:
+        return color, None
+    seen = painter.transform().mapRect(QRectF(rect))
+    corner = device.mapTo(window, QPoint(0, 0))
+    words = suitetheme.words(window, seen.translated(corner.x(), corner.y()))
+    shade = QColor(words.dim if role == 'dim' else words.text)
+    shade.setAlphaF(QColor(color).alphaF() if role == 'text' else 1.0)
+    return shade, words
+
+
+_OUTLINE = ((-1, 0), (1, 0), (0, -1), (0, 1), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7))
+
+
+def _outline(painter: QPainter, rect: QRectF, flags, value: str, words) -> None:
+    """The halo round words: words' own (only where no one colour reads) on the glass bar, else
+    HALO's soft shadow."""
+    if words is None:
+        _halo(painter, rect, flags, value)
+        return
+    if words.halo is None:
+        return
+    pen = painter.pen()
+    painter.setPen(words.halo)
+    for dx, dy in _OUTLINE:
+        painter.drawText(rect.translated(dx, dy), flags, value)
+    painter.setPen(pen)
+
+
 DRAWN = {'rain', 'snow', 'storm'}    # weather Windows' icon font has no glyph for: drawn (weather_mark)
 
 
@@ -159,15 +209,17 @@ def weather_mark(painter: QPainter, rect: QRectF, kind: str, color: QColor, pixe
         marks.lineTo(x - pixels * 0.08, top + pixels * 0.15)
         marks.lineTo(x + pixels * 0.07, top + pixels * 0.15)
         marks.lineTo(x - pixels * 0.06, foot + pixels * 0.02)
+    color, words = words_at(painter, rect, color)
+    halo = HALO if words is None else words.halo
     painter.save()
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setFont(f)
-    _halo(painter, cloud, Qt.AlignCenter, G['cloud'])
+    _outline(painter, cloud, Qt.AlignCenter, G['cloud'], words)
     painter.setPen(color)
     painter.drawText(cloud, Qt.AlignCenter, G['cloud'])
     pen = QPen(color, stroke, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    if HALO is not None:
-        painter.strokePath(marks, QPen(HALO, stroke + 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    if halo is not None:
+        painter.strokePath(marks, QPen(halo, stroke + 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     painter.strokePath(marks, pen)
     if kind == 'snow':
         painter.fillPath(marks, color)
@@ -181,7 +233,8 @@ def glyph(painter: QPainter, rect: QRectF, name: str, color: QColor, pixels: flo
     f = QFont(icon_family())
     f.setPixelSize(max(1, round(pixels)))
     painter.setFont(f)
-    _halo(painter, rect, Qt.AlignCenter, G.get(name, name))
+    color, words = words_at(painter, rect, color)
+    _outline(painter, rect, Qt.AlignCenter, G.get(name, name), words)
     painter.setPen(color)
     painter.drawText(rect, Qt.AlignCenter, G.get(name, name))
 
@@ -193,8 +246,10 @@ def text(painter: QPainter, rect: QRectF, value: str, color: QColor, pixels: flo
     shown = metrics.elidedText(value, Qt.ElideRight, int(rect.width()))
     # centred in its height by its letters, not its line's box (suitetheme.baseline)
     from . import suitetheme
-    rect, align = suitetheme.line_rect(QFontMetricsF(painter.font()), QRectF(rect), align, shown)
-    _halo(painter, rect, align, shown)
+    metrics = QFontMetricsF(painter.font())
+    rect, align = suitetheme.line_rect(metrics, QRectF(rect), align, shown)
+    color, words = words_at(painter, metrics.boundingRect(rect, int(align), shown), color)   # what is behind its letters
+    _outline(painter, rect, align, shown, words)
     painter.setPen(color)
     painter.drawText(rect, align, shown)
 
