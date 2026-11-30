@@ -34,6 +34,7 @@ ABOVE_BAR = 8         # px between the bar and a menu or card opened from it
 PEEK_MS = 60          # ms between looks at the pointer (auto-hide), near the edge or with the dock out
 PEEK_FAR_MS = 120     # and while it is tucked away, with the pointer further than PEEK_FAR px from the edge
 PEEK_FAR = 240
+ARRIVE_FIRST_MS = 450  # ms a docked bar waits at start for the hidden Windows taskbar to slide away
 WM_QUERYENDSESSION, WM_DISPLAYCHANGE = 0x11, 0x7E
 
 
@@ -323,16 +324,18 @@ class Dock(QWidget):
     def start(self) -> None:
         if self.main:
             self.taskbar.recover()
+            if self.cfg['hide_taskbar']:     # gone before the bar's glass first looks behind it: docked,
+                self.taskbar.hide()          # it kept the Windows taskbar's icons in it (0.5.48)
         self.show()
         hwnd = int(self.winId())
         win.no_activate(hwnd)
         self.glass()
         self.place()
         if self.docked():
-            self.hide()           # docked, it comes in from beyond the edge: see arrive()
-        self.slide(True)
+            self.arrive(ARRIVE_FIRST_MS)     # docked, it comes in from beyond the edge once the taskbar has gone
+        else:
+            self.slide(True)
         if self.main and self.cfg['hide_taskbar']:
-            self.taskbar.hide()
             self.place_soon.start()
         self.ticker.start()
         if self.main:
@@ -387,18 +390,21 @@ class Dock(QWidget):
         in streaks (0.5.47)."""
         self.setProperty(theme._KEPT_CLEAR, self.docked())
 
-    def arrive(self) -> None:
+    def arrive(self, wait: int = 200) -> None:
         """Docked: go, then come in from beyond the screen's edge in a moment (once windows have made
-        room), so the glass sees what is really behind the bar as it slides over it."""
+        room, and the Windows taskbar has gone), so the glass sees what is really behind the bar as it
+        slides over it."""
         if self.testing:
             return
         self.hide()
 
         def come():
             if self.docked() and not self.isVisible() and not self.full_screen and self.screen_alive():
+                if self.cfg['hide_taskbar']:
+                    self.taskbar.keep_hidden()
                 self.slide(True)
 
-        QTimer.singleShot(200, come)
+        QTimer.singleShot(wait, come)
 
     def place(self) -> None:
         if self.testing or self.moving or (not self.isVisible() and not self.tucked) or not self.screen_alive():
