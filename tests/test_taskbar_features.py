@@ -2957,7 +2957,8 @@ class AppIconTests(Temp):
     def edge_windows(self, ids):
         windows = [win.Window(hwnd, f'Window {hwnd}', 40, self.EDGE) for hwnd in ids]
         self.patched(window_app_ids=lambda found: {w.hwnd: ids[w.hwnd] for w in found},
-                     app_windows=lambda pid: windows)
+                     app_windows=lambda pid: windows,
+                     taskbar_settings=lambda: (True, 0))       # pins show on every dock, whatever this PC's setting
         real = shortcuts.web_app_shortcut
         shortcuts.web_app_shortcut = lambda app_id: ''        # nothing from this PC's Start menu
         self.addCleanup(setattr, shortcuts, 'web_app_shortcut', real)
