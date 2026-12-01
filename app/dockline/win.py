@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from ctypes import wintypes
 from dataclasses import dataclass, field
 
@@ -336,8 +337,31 @@ def _store_app_pid(hwnd, frame_pid: int) -> int:
     return found[0]
 
 
+_APPS_FRESH = 0.5             # s a look at the open windows is good for, unless Windows said one changed
+_apps_seen: tuple[float, int, list] = (-1.0, 0, [])
+
+
+def forget_app_windows() -> None:
+    """Windows told of a window opening, closing, coming to the front or changing title: the next
+    app_windows() looks again."""
+    global _apps_seen
+    _apps_seen = (-1.0, 0, [])
+
+
 def app_windows(own_pid: int) -> list[Window]:
-    """The windows the taskbar would show, in Windows' z-order."""
+    """The windows the taskbar would show, in Windows' z-order. Each display's bar asks every
+    second: one look serves them all (a tenth of Dockline's time was this walk, 2026-12-01)."""
+    global _apps_seen
+    at, pid, seen = _apps_seen
+    now = time.monotonic()
+    if pid == own_pid and 0 <= now - at < _APPS_FRESH:
+        return list(seen)
+    found = _app_windows(own_pid)
+    _apps_seen = (now, own_pid, found)
+    return list(found)
+
+
+def _app_windows(own_pid: int) -> list[Window]:
     found: list[Window] = []
 
     def each(hwnd, _):

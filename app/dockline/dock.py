@@ -740,6 +740,7 @@ class Dock(QWidget):
         return any(tile.ID == 'apps' and tile.previews_visible() for tile in self.tiles)
 
     def shell_notice(self, code: int, hwnd: int) -> None:
+        win.forget_app_windows()
         apps = next((t for t in self.tiles if t.ID == 'apps'), None)
         if apps is None:
             return
