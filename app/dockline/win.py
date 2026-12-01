@@ -661,6 +661,108 @@ def icon_beside(path: str, dark: bool = False) -> str:
     return ''
 
 
+# -- the program behind a local web app
+#
+# A program can show its window as a browser's web app on a page it serves itself (Homework Hub
+# opens Edge with --app=http://127.0.0.1:<port>/). Such a window gives only the page's small
+# icon; the program's own file has the large one, and starting the program opens the app again.
+# The browser holds a connection to the program's port: that tells which program it is.
+
+class _TCPROW(ctypes.Structure):
+    _fields_ = [('state', wintypes.DWORD), ('local_addr', wintypes.DWORD), ('local_port', wintypes.DWORD),
+                ('remote_addr', wintypes.DWORD), ('remote_port', wintypes.DWORD), ('pid', wintypes.DWORD)]
+
+
+def tcp_connections() -> list[tuple[int, int, int, int, int, int]]:
+    """Every IPv4 TCP connection and listener: (state, local address, local port, remote address,
+    remote port, owning process). Addresses as their first byte first, ports as numbers."""
+    iphlpapi = ctypes.WinDLL('iphlpapi')
+    size = wintypes.DWORD(0)
+    iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, 2, 5, 0)    # AF_INET, OWNER_PID_ALL
+    for _ in range(3):
+        buffer = ctypes.create_string_buffer(size.value + 4096)
+        size = wintypes.DWORD(len(buffer))
+        if iphlpapi.GetExtendedTcpTable(buffer, ctypes.byref(size), False, 2, 5, 0) == 0:
+            break
+    else:
+        return []
+    count = ctypes.c_uint32.from_buffer(buffer).value
+    rows = (_TCPROW * count).from_buffer(buffer, 4)
+
+    def port(value: int) -> int:
+        return ((value & 0xFF) << 8) | ((value >> 8) & 0xFF)
+    return [(r.state, r.local_addr, port(r.local_port), r.remote_addr, port(r.remote_port), r.pid) for r in rows]
+
+
+def _letters(text: str) -> str:
+    return ''.join(c for c in text.lower() if c.isalnum())
+
+
+def local_server(browser: str, title: str = '', connections=None) -> str:
+    """The program serving the pages a browser has open on this PC's own address (127.x): its file,
+    or '' when there is none or no telling which (several, none named like the window's title).
+    The browser drops its connection once the page is idle; then the one program listening on
+    this PC that is named like the window's title (HomeworkHub.exe, "Homework Hub") is taken.
+    Browsers and Windows' own services are never it."""
+    if connections is None:
+        try:
+            connections = tcp_connections()
+        except OSError:
+            return ''
+    browser = browser.lower()
+    listening = {}
+    for state, local_addr, local_port, _remote, _rport, pid in connections:
+        if state == 2 and (local_addr & 0xFF) in (0, 127):                     # MIB_TCP_STATE_LISTEN
+            listening.setdefault(local_port, pid)
+    windows_folder = os.environ.get('WINDIR', r'C:\Windows').lower() + '\\'
+
+    def server_at(port: int) -> str:
+        server = process_path(listening[port])
+        if not server or server.lower() == browser or listening[port] == os.getpid() \
+                or os.path.basename(server).lower() in _NOT_SERVERS or server.lower().startswith(windows_folder):
+            return ''
+        return server
+
+    def named(found: set) -> set:
+        stems = {f: _letters(os.path.splitext(os.path.basename(f))[0]) for f in found}
+        hits = [f for f, stem in stems.items() if len(stem) >= 4 and stem in _letters(title)]
+        return set(hits) if len(hits) == 1 else set()
+
+    found = set()
+    for state, _local, _lport, remote_addr, remote_port, pid in connections:
+        if state != 5 or remote_addr & 0xFF != 127 or remote_port not in listening:   # ESTABLISHED
+            continue
+        if process_path(pid).lower() == browser and server_at(remote_port):
+            found.add(server_at(remote_port))
+    if not found:                                      # the page is idle: by name alone
+        found = named({s for s in map(server_at, listening) if s})
+    elif len(found) > 1:
+        found = named(found)
+    return found.pop() if found else ''
+
+
+_NOT_SERVERS = {'msedge.exe', 'chrome.exe', 'brave.exe', 'firefox.exe', 'opera.exe', 'vivaldi.exe',
+                'msedgewebview2.exe', 'svchost.exe', 'system'}
+_servers: dict[tuple[str, int], tuple[float, str]] = {}
+
+
+def web_app_server(window: 'Window', app_id: str) -> str:
+    """local_server() for a web app's window on a page of this PC's own (an AppUserModelID such as
+    MSEdge.127.0.0.1_/ or MSEdge.localhost_/). Once found it is kept for that window; while not
+    found it is looked for again at most every 20 seconds."""
+    host = app_id.lower().partition('.')[2]
+    if not (host.startswith('127.') or host.startswith('localhost_')):
+        return ''
+    now = time.monotonic()
+    key = (app_id.lower(), window.hwnd)
+    known = _servers.get(key)
+    if known is None or (not known[1] and now - known[0] > 20):
+        if len(_servers) > 64:
+            _servers.clear()
+        known = _servers[key] = (now, local_server(window.path, window.title))
+    return known[1]
+
+
 _window_ids: dict[int, str] = {}
 
 
