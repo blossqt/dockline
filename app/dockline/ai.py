@@ -82,6 +82,7 @@ RATE_LIMIT_SAY = 900    # s: a reading kept this long through rate limits says w
 RATE_LIMITED = 'Usage requests are rate-limited.'
 LOW_THRESHOLD = 15.0    # warn once per reset window when remaining allowance drops to or below 15%
 CREATE_NO_WINDOW = 0x08000000
+CREATE_SUSPENDED = 0x00000004
 
 
 def normalize_refresh_mode(value) -> str:
@@ -404,13 +405,20 @@ def _refresh_antigravity_cli_token() -> bool:
     # Windows Terminal opened for it for a moment, took the focus, and pulled the user out of a game
     # about once an hour (2026-12-01). So the updater is switched off for this run, and everything
     # agy starts is ended with it (a job it can't leave).
+    # The switch alone did not stop the updater, so agy is started paused, put in a job that allows
+    # it no process of its own (ActiveProcessLimit 1: no updater, no console), and only then let run.
     env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE='1')
     job = _closing_job()
+    if not job:
+        return False                                 # without the job agy could flash a terminal
     try:
         proc = subprocess.Popen([exe, 'models'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                stdin=subprocess.DEVNULL, env=env, creationflags=CREATE_NO_WINDOW)
-        if job:
-            ctypes.windll.kernel32.AssignProcessToJobObject(job, int(proc._handle))
+                                stdin=subprocess.DEVNULL, env=env,
+                                creationflags=CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        if not _held_in(job, proc):
+            proc.kill()
+            proc.communicate()
+            return False
         try:
             proc.communicate(timeout=8)
         except subprocess.TimeoutExpired:
@@ -423,6 +431,19 @@ def _refresh_antigravity_cli_token() -> bool:
     finally:
         if job:
             ctypes.windll.kernel32.CloseHandle(job)  # ends whatever agy left running
+
+
+def _held_in(job: int, proc) -> bool:
+    """Put a paused process in the job, then let it run; False (still paused) if it could not be."""
+    handle = int(getattr(proc, '_handle', 0) or 0)
+    if not handle:
+        return False
+    k = ctypes.windll.kernel32
+    if not k.AssignProcessToJobObject(job, handle):
+        return False
+    ntdll = ctypes.windll.ntdll
+    ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    return ntdll.NtResumeProcess(handle) == 0
 
 
 def _full_screen_anywhere() -> bool:
@@ -448,8 +469,8 @@ class _JobLimitsEx(ctypes.Structure):
 
 
 def _closing_job() -> int:
-    """A job whose processes all end when it is closed, and which they can't break away from; 0 if
-    Windows would not make one."""
+    """A job for one process: it can start none of its own, can't break away, and ends when the job
+    is closed; 0 if Windows would not make one."""
     try:
         k = ctypes.windll.kernel32
         k.CreateJobObjectW.restype = wintypes.HANDLE
@@ -460,7 +481,8 @@ def _closing_job() -> int:
         if not job:
             return 0
         limits = _JobLimitsEx()
-        limits.Basic.LimitFlags = 0x2000             # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        limits.Basic.LimitFlags = 0x2000 | 0x8       # KILL_ON_JOB_CLOSE, ACTIVE_PROCESS:
+        limits.Basic.ActiveProcessLimit = 1          # the process itself, and nothing it starts
         if not k.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             k.CloseHandle(job)
             return 0
