@@ -3462,6 +3462,28 @@ class DesktopGlassTests(unittest.TestCase):
         part = theme._draw_desktop(self.picture(), '6', '0', QColor('lime'), monitors, QRect(0, 950, 1000, 50))
         self.assertEqual(part.pixelColor(500, 20).name(), '#00ff00')     # below the fitted picture
 
+    def test_wallpaper_read_no_bigger_than_the_screens_show_it(self):
+        """A big photo is read at the size fill needs on the largest screen, not all its pixels; a
+        centred or tiled one at its own size. The whole picture is not kept past drawing."""
+        import os
+        import tempfile
+        from PySide6.QtCore import QRect, QSize
+        from PySide6.QtGui import QImage, QImageReader
+        from dockline import suitetheme as theme
+        path = os.path.join(tempfile.mkdtemp(), 'wall.png')
+        QImage(6000, 3000, QImage.Format_RGB32).save(path)
+        monitors = [QRect(0, 0, 2560, 1440), QRect(-1920, 719, 1920, 1200)]
+        reader = QImageReader(path)
+        theme._read_small(reader, '10', '0', monitors)
+        self.assertEqual(reader.read().size(), QSize(2880, 1440))      # fills 2560 x 1440 with no gap
+        for style, tiled in (('0', '0'), ('10', '1')):
+            reader = QImageReader(path)
+            theme._read_small(reader, style, tiled, monitors)
+            self.assertEqual(reader.read().size(), QSize(6000, 3000))
+        theme._desk_picture = (('x', 1), QImage(10, 10, QImage.Format_RGB32))
+        theme._forget_desk_picture()
+        self.assertIsNone(theme._desk_picture[1])
+
     def test_kept_clear_glass_takes_the_desktop(self):
         """Kept clear, what is under the bar comes from the desktop, not the last shot (which held an
         old wallpaper)."""

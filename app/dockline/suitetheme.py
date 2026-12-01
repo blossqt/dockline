@@ -60,7 +60,7 @@ from dataclasses import dataclass, replace
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation,
                             QRect, QRectF, QSize, QSizeF, Qt, QSequentialAnimationGroup, QTimer, QVariantAnimation, Signal)
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QGuiApplication, QImage, QImageReader, QLinearGradient,
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QGuiApplication, QImage, QImageIOHandler, QImageReader, QLinearGradient,
                            QFontMetricsF, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion,
                            QTextLayout)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox,
@@ -339,6 +339,74 @@ def install(app) -> None:
     _wall_watch.timeout.connect(_look_at_wall)
     _wall_watch.start()
     QTimer.singleShot(_WARM_AFTER + 500, _look_at_wall)
+    _watch_rest(app)
+
+
+# --------------------------------------------------------------------------- memory at rest
+#
+# An app at rest - none of its windows in use, none opening or closing - gives Windows back the
+# memory it is not using: what Python and Qt set up at start and never touch again, the pictures
+# of windows since closed. Task Manager's Memory column fell from 25 MB to 3-8 MB for Hanami, Keytap
+# and Dropshift (2026-12-01). Pages it touches again come back from memory Windows still holds, in
+# microseconds each, so a window opening later opens as quickly.
+
+_REST_LOOK = 10_000         # ms between looks at whether the app is at rest
+_REST_AFTER = 30.0          # s at rest before its memory is given back
+_REST_AGAIN = 600.0         # s, and again this often while it stays at rest
+_rest_watch = None
+_rest_state: dict = {}
+
+
+def _in_use(app) -> tuple:
+    """What says the app is being used, as a value that changes when that does: its active window,
+    an open pop-up, and the windows it shows."""
+    active, popup = app.activeWindow(), app.activePopupWidget()
+    shown = frozenset(id(w) for w in app.topLevelWidgets() if w.isVisible())
+    return (active is not None or popup is not None, shown)
+
+
+def _watch_rest(app) -> None:
+    global _rest_watch
+    if os.environ.get('SUITE_TRIM') == '0' or QGuiApplication.platformName() != 'windows':
+        return
+    _rest_state.update(seen=None, since=time.monotonic(), trimmed=0.0)
+    _rest_watch = QTimer(app)
+    _rest_watch.setInterval(_REST_LOOK)
+    _rest_watch.timeout.connect(lambda: _rest_tick(app))
+    _rest_watch.start()
+
+
+def _rest_tick(app, now: float | None = None) -> bool:
+    """Give memory back when the app has been at rest long enough: True when it did."""
+    now = time.monotonic() if now is None else now
+    try:
+        seen = _in_use(app)
+    except RuntimeError:
+        return False
+    if seen != _rest_state.get('seen') or seen[0]:
+        _rest_state.update(seen=seen, since=now, trimmed=0.0)
+        return False
+    if now - _rest_state['since'] < _REST_AFTER:
+        return False
+    if _rest_state['trimmed'] and now - _rest_state['trimmed'] < _REST_AGAIN:
+        return False
+    _rest_state['trimmed'] = now
+    give_back_memory()
+    return True
+
+
+def give_back_memory() -> None:
+    """Hand Windows back the memory the app is not using now (its working set: it stays committed,
+    and comes back on touch) - on a thread of its own, so the windows' thread never waits on it."""
+    def trim() -> None:
+        try:
+            kernel = ctypes.WinDLL('kernel32')
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+            kernel.SetProcessWorkingSetSize(kernel.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except (AttributeError, OSError):
+            pass
+    threading.Thread(target=trim, name='suite-rest', daemon=True).start()
 
 
 def leave(code: int) -> int:
@@ -617,6 +685,7 @@ def _engine_process() -> bool:
 
 
 _desk_picture: tuple = ((), None)     # (path, when written), the picture as read
+_DESK_PICTURE_FOR = 10_000           # ms the picture is kept after drawing a part: the parts are kept instead
 _desk_parts: dict = {}               # a part of the desktop asked for -> (how it was drawn, the image)
 
 
@@ -654,21 +723,49 @@ def desktop_under(screen, native: QRect) -> QImage | None:
     kept = _desk_parts.get(key)
     if kept is not None and kept[0] == how:
         return kept[1]
+    monitors = [QRect(*r) for r in screens]
     if _desk_picture[0] != seen:
         picture = None
         if path:
             reader = QImageReader(path)
             reader.setAutoTransform(True)
+            _read_small(reader, style, tiled, monitors)
             picture = reader.read()
             if picture.isNull():
                 return None
         _desk_picture = (seen, picture)
-    part = _draw_desktop(_desk_picture[1], style, tiled, ground, [QRect(*r) for r in screens], native)
+        QTimer.singleShot(_DESK_PICTURE_FOR, _forget_desk_picture)
+    part = _draw_desktop(_desk_picture[1], style, tiled, ground, monitors, native)
     part.setDevicePixelRatio(screen.devicePixelRatio())
     if len(_desk_parts) > 8:
         _desk_parts.clear()
     _desk_parts[key] = (how, part)
     return part
+
+
+def _forget_desk_picture() -> None:
+    """The whole picture, read, is let go once the bars have drawn their parts of it: kept, a photo
+    wallpaper held 100 MB and more for nothing (Dockline 0.5.60, 2026-12-01)."""
+    global _desk_picture
+    _desk_picture = ((), None)
+
+
+def _read_small(reader: QImageReader, style: str, tiled: str, monitors: list) -> None:
+    """Read the picture no bigger than the screens show it (fill, fit, stretch, span): a 6K photo
+    on 1440p screens is drawn at a quarter of its pixels anyway, and its glass is blurred."""
+    size = reader.size()
+    if tiled == '1' or style == '0' or not size.isValid() or not monitors \
+            or reader.transformation() != QImageIOHandler.TransformationNone:
+        return
+    areas = list(monitors)
+    if style == '22':
+        whole = QRect(monitors[0])
+        for m in monitors:
+            whole = whole.united(m)
+        areas = [whole]
+    scale = max(max(a.width() / size.width(), a.height() / size.height()) for a in areas)
+    if scale < 1.0:
+        reader.setScaledSize(QSize(max(1, math.ceil(size.width() * scale)), max(1, math.ceil(size.height() * scale))))
 
 
 def _draw_desktop(picture: QImage | None, style: str, tiled: str, ground: QColor, monitors: list,
