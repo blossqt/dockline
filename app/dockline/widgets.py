@@ -251,10 +251,10 @@ class Tile(QWidget):
         self.lines(painter, QRectF(rect.x() + side - 2, rect.y(), rect.width() - side - 4, side), main, sub,
                    roll='ring')
 
-    def open_card(self, content: QWidget, width: int = 300) -> None:
+    def open_card(self, content: QWidget, width: int = 300, pad: int | None = None) -> None:
         if self.dock.editing or Card.just_closed(self):
             return
-        self.card = Card(self, content, width)
+        self.card = Card(self, content, width) if pad is None else Card(self, content, width, pad)
         if self.dock.testing:                    # drawn by --render and --self-test, never shown
             return
         self.card.open()
@@ -2093,6 +2093,10 @@ class _MediaProgress(QWidget):
                    Qt.AlignRight | Qt.AlignVCenter)
 
 
+MEDIA_PAD = 6          # the glass round the media card's pages: a thin rim, not the cards' 16 px frame
+MEDIA_RADIUS = 7       # a page's corners, inside the card's 13 px ones by that rim
+
+
 class _MediaPage(QWidget):
     """One app's session, as a card in Android's media player: its art behind, its name, the title
     and artist, and the controls."""
@@ -2106,6 +2110,7 @@ class _MediaPage(QWidget):
         self.art = QPixmap()
         self.buttons = {kind: _MediaButton(self, kind, kind == 'toggle') for kind in ('previous', 'toggle', 'next')}
         self.progress = _MediaProgress(self)
+        self.setMouseTracking(True)                        # the hand over the title
         self.show_session(session)
 
     def show_session(self, session) -> None:
@@ -2135,6 +2140,37 @@ class _MediaPage(QWidget):
     def pressed(self, kind: str) -> None:
         self.carousel.command(self.session, kind)
 
+    def title_rect(self) -> QRectF:
+        return QRectF(14, 33, self.width() - 28, 24)
+
+    def title_words(self) -> QRectF:
+        """Where the title's words are (in the suite's serif, as Hanami's titles): a click there brings
+        up the window that plays it."""
+        f = L.font(17, 400)
+        f.setFamily(L.serif_family())
+        metrics = QFontMetricsF(f)
+        box = self.title_rect()
+        shown = metrics.elidedText(self.session.title or 'Unknown title', Qt.ElideRight, int(box.width()))
+        return QRectF(box.left() - 4, box.top(), min(box.width(), metrics.horizontalAdvance(shown)) + 8, box.height())
+
+    def mouseMoveEvent(self, event):
+        over = self.title_words().contains(event.position())
+        self.setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.title_words().contains(event.position()):
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.title_words().contains(event.position()):
+            self.carousel.bring_up(self.session)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def seek(self, seconds: float) -> None:
         self.carousel.seek(self.session, seconds)
 
@@ -2155,7 +2191,7 @@ class _MediaPage(QWidget):
         rect = QRectF(self.rect())
         from PySide6.QtGui import QPainterPath, QLinearGradient
         shape = QPainterPath()
-        shape.addRoundedRect(rect, 12, 12)
+        shape.addRoundedRect(rect, MEDIA_RADIUS, MEDIA_RADIUS)
         painter.setClipPath(shape)
         if self.on_art():                                  # the art fills the card, darkened to read on
             scaled = self.art.size().scaled(self.size(), Qt.KeepAspectRatioByExpanding)
@@ -2175,8 +2211,8 @@ class _MediaPage(QWidget):
         soft.setAlpha(190)
         session = self.session
         L.text(painter, QRectF(14, 10, rect.width() - 28, 18), session.app, soft, 12, 500, Qt.AlignLeft | Qt.AlignVCenter)
-        L.text(painter, QRectF(14, 34, rect.width() - 28, 22), session.title or 'Unknown title', ink, 16, 600,
-               Qt.AlignLeft | Qt.AlignVCenter)
+        L.text(painter, self.title_rect(), session.title or 'Unknown title', ink, 17, 400,
+               Qt.AlignLeft | Qt.AlignVCenter, L.serif_family())
         L.text(painter, QRectF(14, 56, rect.width() - 28, 18), session.artist, soft, 13, 400,
                Qt.AlignLeft | Qt.AlignVCenter)
 
@@ -2311,6 +2347,16 @@ class _MediaCarousel(QWidget):
             from . import media
             media.media().seek(session.id, seconds)
 
+    def bring_up(self, session) -> None:
+        """The window playing it to the front (or its app started), the card put away."""
+        self.brought = session.id
+        if self.tile.dock.testing:
+            return
+        card = getattr(self.tile, 'card', None)
+        if card is not None:
+            card.close()
+        win.bring_up_media_app(session.id, session.title)
+
     def command(self, session, kind: str) -> None:
         if self.tile.dock.testing:
             return
@@ -2419,6 +2465,7 @@ class MediaTile(Tile):
         # placed in the card before either is shown or hidden: shown while still without a parent,
         # the carousel came up for a moment as a blank window of its own in the middle of the screen
         self.empty = _label('No media playing.', 'sub')
+        self.empty.setContentsMargins(10, 8, 10, 8)        # the card's rim is thin round the pages
         layout.addWidget(self.empty)
         self.carousel = _MediaCarousel(self, self.sessions, content)
         layout.addWidget(self.carousel)
@@ -2426,7 +2473,7 @@ class MediaTile(Tile):
         self.carousel.setVisible(bool(self.sessions))
         if not self.dock.testing:
             self.source.quick(True)
-        self.open_card(content, 340)
+        self.open_card(content, 340, MEDIA_PAD)
 
     def card_closed(self):
         self.carousel = None
@@ -3670,6 +3717,15 @@ class _AITile(Tile):
     def refresh_now(self) -> None:
         self.dock.ai.fetch(force=True)
 
+    def open_provider(self, provider: str) -> None:
+        """A provider's name was clicked: its app up, the card put away."""
+        self.opened = provider
+        if self.dock.testing:
+            return
+        if self.card is not None:
+            self.card.close()
+        win.open_ai_app(provider)
+
     def set_show_used(self, show_used: bool) -> None:
         self.dock.cfg['ai_show_used'] = bool(show_used)
         self.dock.changed('ai')
@@ -3728,7 +3784,13 @@ class _AITile(Tile):
             plan = f" · {state['plan']}" if state.get('plan') else ''
             title_lbl = _label(f"{info['name']}{plan}")
             title_lbl.setStyleSheet('font-weight: 600;')
-            head.addWidget(title_lbl, 1)
+            # the name opens the app (Antigravity for Gemini), as the media card's title does its player
+            title_lbl.setCursor(Qt.PointingHandCursor)
+            title_lbl.setToolTip(f"Open {win.AI_APPS[provider][1]}" if provider in win.AI_APPS else '')
+            title_lbl.mouseReleaseEvent = (lambda event, p=provider: self.open_provider(p)
+                                           if event.button() == Qt.LeftButton else None)
+            head.addWidget(title_lbl, 0)
+            head.addStretch(1)
             block_lay.addLayout(head)
 
             if state.get('connected') and state.get('windows'):

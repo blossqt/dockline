@@ -26,7 +26,7 @@ class Card(QWidget):
     closed_for = None
     closing: list = []      # closed cards, kept from Python until Qt has deleted them (see closeEvent)
 
-    def __init__(self, tile, content: QWidget, width: int = 300):
+    def __init__(self, tile, content: QWidget, width: int = 300, pad: int = PAD):
         super().__init__(None, Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.tile = tile
         self.look = tile.look                  # the card's own on the Glass bar (Tile.click_now, Dock.card_look)
@@ -35,7 +35,7 @@ class Card(QWidget):
         self.setStyleSheet(L.card_css(self.look))
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetNoConstraint)
-        layout.setContentsMargins(PAD, PAD, PAD, PAD)
+        layout.setContentsMargins(pad, pad, pad, pad)  # thinner round a picture (the media card's art)
         layout.addWidget(content)
         self.content = content
         self.setFixedWidth(width)
