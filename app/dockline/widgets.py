@@ -143,6 +143,13 @@ class Tile(QWidget):
         self.update()
         self.dock.fit_now()
 
+    def show_if_changed(self, shown) -> None:
+        """Repaint only when what the tile shows changed: each repaint of a glass bar is a fresh
+        frame of the whole layered window, every second, for a number that read the same."""
+        if shown != getattr(self, '_shown', None):
+            self._shown = shown
+            self.update()
+
     # -- for widgets to fill in
     def setup(self): pass
     def tick(self): pass
@@ -1553,7 +1560,7 @@ class RecycleTile(Tile):
 
     def read(self):
         self.items, self.bytes = sysinfo.recycle_bin()
-        self.update()
+        self.show_if_changed(self.items)
 
     def tick(self):
         self.count += 1
@@ -1650,7 +1657,7 @@ class ProcessorTile(Tile):
 
     def tick(self):
         self.share = self.reader.read()
-        self.update()
+        self.show_if_changed(round(self.share * 100))
 
     def paint(self, painter, rect, look):
         self.ring_and_lines(painter, rect, self.share, f'{round(self.share * 100)}%', 'CPU')
@@ -1669,7 +1676,7 @@ class MemoryTile(Tile):
 
     def tick(self):
         self.share, self.used, self.total = sysinfo.memory()
-        self.update()
+        self.show_if_changed((round(self.share * 100), round(self.used, 1)))
 
     def paint(self, painter, rect, look):
         self.ring_and_lines(painter, rect, self.share, f'{round(self.share * 100)}%', 'RAM')
@@ -1691,7 +1698,7 @@ class NetworkTile(Tile):
 
     def tick(self):
         self.down, self.up = self.reader.read()
-        self.update()
+        self.show_if_changed((sysinfo.rate(self.down), sysinfo.rate(self.up)))
 
     def paint(self, painter, rect, look):
         big, small = self.sizes()
@@ -1717,7 +1724,7 @@ class BatteryTile(Tile):
 
     def tick(self):
         self.state = sysinfo.battery()
-        self.update()
+        self.show_if_changed(self.state)
 
     def paint(self, painter, rect, look):
         side = rect.height()
@@ -1965,7 +1972,7 @@ class DayProgressTile(Tile):
         return (now.hour * 3600 + now.minute * 60 + now.second) / 86400
 
     def tick(self):
-        self.update()
+        self.show_if_changed(round(self.share() * 1000))      # the ring moves on each tenth of a percent
 
     def paint(self, painter, rect, look):
         share = self.share()
@@ -2528,7 +2535,7 @@ class VolumeTile(Tile):
     def read(self):
         self.level = audio.volume()
         self.muted = bool(audio.output_muted())
-        self.update()
+        self.show_if_changed((self.level, self.muted))
 
     def tick(self):
         self.count += 1
@@ -3172,7 +3179,8 @@ class ClockTile(Tile):
         self.seconds.timeout.connect(self.next_second)
 
     def tick(self):
-        self.update()
+        now = dt.datetime.now()
+        self.show_if_changed((self.time_text(now), now.date()))     # once a minute, not every second
 
     def time_text(self, now: dt.datetime, seconds: bool = False) -> str:
         if self.dock.cfg['clock24']:

@@ -74,6 +74,7 @@ REFRESH_SECONDS = {
 POLL_EVERY = 45         # default seconds between background network refreshes
 CARD_POLL_EVERY = 20    # seconds between refreshes while an AI popup card is open
 WATCH_EVERY = 2         # seconds between local credential/session activity checks
+FS_LOOK_MS = 700        # ms from a write in a watched folder to the look it brings (one per write burst)
 LIVE_DEBOUNCE = 1.5     # quiet seconds after local file activity before polling
 LIVE_MAX_WAIT = 4.0     # max seconds to wait during continuous streaming before polling
 MIN_LIVE_GAP = 12.0     # minimum seconds between automatic live polls per provider
@@ -779,6 +780,7 @@ CLAUDE_PRICES = (
 )
 HAIKU_LONG = 100_000      # Claude Haiku 5.5: prompts past this many tokens cost 5x ($0.50 / $2.50)
 COST_KEEP = 8 * 86400     # s of replies kept: a weekly window and a day to spare
+COST_LIST_EVERY = 120.0   # s between full searches for transcripts; between them only the newest folders
 WINDOW_SPAN = {'session': 5 * 3600, 'weekly': 7 * 86400, 'sonnet': 7 * 86400, 'opus': 7 * 86400}
 
 
@@ -812,9 +814,29 @@ class _TranscriptCosts:
         self.read_to: dict[str, tuple[int, float]] = {}     # path: (bytes read, mtime then)
         self.replies: dict[object, tuple[float, float]] = {}  # reply key: (time, dollars)
         self.lock = threading.Lock()
+        self._listed: list[Path] = []
+        self._listed_at = -1e9
 
     def _files(self) -> list[Path]:
         return []
+
+    def _recent_files(self) -> list[Path]:
+        """Transcripts in the folders being written now: cheap, looked for at every look."""
+        return []
+
+    def _known_files(self) -> list[Path]:
+        """Every transcript, from a full search at most every COST_LIST_EVERY, and those in the
+        newest folders at each look. The full search walked 159 folders and 3 GB of Claude Code's
+        transcripts at every poll, every 11 s or so while Claude worked (2026-12-01)."""
+        mono = time.monotonic()
+        if mono - self._listed_at >= COST_LIST_EVERY:
+            self._listed = self._files()
+            self._listed_at = mono
+            return list(self._listed)
+        known = {str(p) for p in self._listed}
+        fresh = [p for p in self._recent_files() if str(p) not in known]
+        self._listed.extend(fresh)
+        return list(self._listed)
 
     def _line_ok(self, line: bytes) -> bool:
         return True
@@ -825,7 +847,7 @@ class _TranscriptCosts:
     def look(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
         oldest = now - COST_KEEP
-        for path in self._files():
+        for path in self._known_files():
             try:
                 stat = path.stat()
             except OSError:
@@ -901,6 +923,9 @@ class ClaudeCosts(_TranscriptCosts):
             return list(self.projects.rglob('*.jsonl'))
         except OSError:
             return []
+
+    def _recent_files(self) -> list[Path]:
+        return [path for sub in _newest_subdirs(self.projects, 4) for _t, path in _newest_files_in(sub, '.jsonl', 4)]
 
     def _line_ok(self, line: bytes) -> bool:
         return b'"usage"' in line and b'"assistant"' in line
@@ -987,6 +1012,15 @@ class GeminiCosts(_TranscriptCosts):
                 found.extend(root.glob('*/.system_generated/logs/transcript.jsonl'))
             except OSError:
                 continue
+        return found
+
+    def _recent_files(self) -> list[Path]:
+        found = []
+        for root in self.roots:
+            for sub in _newest_subdirs(root, 3):
+                path = sub / '.system_generated' / 'logs' / 'transcript.jsonl'
+                if path.is_file():
+                    found.append(path)
         return found
 
     def _line_ok(self, line: bytes) -> bool:
@@ -1695,6 +1729,7 @@ class AIUsage(QObject):
     changed = Signal(dict)
     busy_changed = Signal(bool)
     low_allowance = Signal(str, str, float)     # provider name, window label, remaining %
+    _scanned = Signal(float, object)            # a look at the CLIs' folders, made on its own thread
 
     def __init__(self, cfg, testing: bool = False, home: Path | None = None, opener=_http_json):
         super().__init__()
@@ -1729,6 +1764,8 @@ class AIUsage(QObject):
         self._watcher: QFileSystemWatcher | None = None
         self._fs_debounce: QTimer | None = None
         self._live_timer: QTimer | None = None
+        self._scanning = False
+        self._scanned.connect(self._take_scan)
         self.latest: dict[str, dict] = {p: _empty_state(False) for p in PROVIDERS}
         if testing:
             self.latest = sample_snapshot()
@@ -1968,7 +2005,7 @@ class AIUsage(QObject):
             self._watcher = QFileSystemWatcher(self)
             self._fs_debounce = QTimer(self)
             self._fs_debounce.setSingleShot(True)
-            self._fs_debounce.setInterval(250)
+            self._fs_debounce.setInterval(FS_LOOK_MS)
             self._fs_debounce.timeout.connect(self._on_fs_activity)
             self._live_timer = QTimer(self)
             self._live_timer.setSingleShot(True)
@@ -1987,7 +2024,9 @@ class AIUsage(QObject):
         self.poke(max_age=interval)
 
     def _queue_fs_check(self, _path: str = '') -> None:
-        if not self._stopped and self._fs_debounce is not None:
+        # Not started again by each write: Claude Code writes its transcript many times a second
+        # while it works, which held the look off until it stopped.
+        if not self._stopped and self._fs_debounce is not None and not self._fs_debounce.isActive():
             self._fs_debounce.start()
 
     def _schedule_live_timer(self, mono: float) -> None:
@@ -2003,17 +2042,41 @@ class AIUsage(QObject):
     def _on_fs_activity(self) -> None:
         if self._stopped or self.testing:
             return
-        mono = time.monotonic()
-        self.watch_files(now_mono=mono)
-        self._schedule_live_timer(mono)
+        self.watch_files_soon(time.monotonic())
 
     def _on_live_timer(self) -> None:
         if self._stopped or self.testing:
             return
-        mono = time.monotonic()
-        self.watch_files(now_mono=mono)
-        if self._pending_live:
-            self._schedule_live_timer(mono)
+        self.watch_files_soon(time.monotonic())
+
+    def watch_files_soon(self, mono: float) -> None:
+        """watch_files, with the look at the folders made on a thread of its own: on the bar's
+        thread it was a fifth of Dockline's time while Claude Code worked, Windows answering for
+        each folder and file (2026-12-01). One look at a time; what it finds is taken here."""
+        if self._scanning or self._stopped:
+            return
+        self._scanning = True
+        self._last_watch = mono
+
+        def look() -> None:
+            try:
+                found = self._scan_local_state(mono)
+            except Exception:                   # noqa: BLE001 - no look this time: the next one
+                found = None
+            try:
+                self._scanned.emit(mono, found)
+            except RuntimeError:                # closing
+                pass
+
+        threading.Thread(target=look, name='ai-look', daemon=True).start()
+
+    def _take_scan(self, mono: float, found) -> None:
+        self._scanning = False
+        if found is None or self._stopped:
+            return
+        self._apply_scan(mono, found)
+        if self._live_timer is not None:
+            self._schedule_live_timer(time.monotonic())
 
     def _maybe_warn_low(self, provider: str, state: dict) -> tuple[str, str, float] | None:
         if state.get('connected') and state.get('windows'):
@@ -2093,7 +2156,10 @@ class AIUsage(QObject):
             return set()
         mono = time.monotonic() if now_mono is None else now_mono
         self._last_watch = mono
-        creds, acts, watch_paths = self._scan_local_state(mono)
+        return self._apply_scan(mono, self._scan_local_state(mono))
+
+    def _apply_scan(self, mono: float, found) -> set[str]:
+        creds, acts, watch_paths = found
         if self._watcher is not None and self.live_watching_enabled():
             self._sync_watcher_paths(watch_paths)
 
@@ -2148,10 +2214,17 @@ class AIUsage(QObject):
         self._last_step = mono
         self._last_card_open = card_open
 
-        watch_iv = float(WATCH_EVERY) if self.live_watching_enabled() else 10.0
+        # Windows tells the folder watcher of every write: the look on the clock is only a fallback
+        # then. Every 2 s it walked Claude Code's, Codex's and Gemini's folders on the bar's own
+        # thread, beside the watcher's own looks (2026-12-01).
+        watching = self._watcher is not None and bool(self._watcher.directories())
+        watch_iv = float(WATCH_EVERY) if self.live_watching_enabled() and not watching else 10.0
         triggered: set[str] = set()
         if self._last_watch == 0.0 or (mono - self._last_watch) >= watch_iv:
-            triggered |= self.watch_files(now_mono=mono)
+            if now_mono is None:
+                self.watch_files_soon(mono)
+            else:                               # tests step the clock themselves: at once
+                triggered |= self.watch_files(now_mono=mono)
 
         due = self._ready_live_providers(mono) | self._expired_window_providers(mono)
         interval = float(poll_interval_for(self.refresh_mode(), card_open=card_open))

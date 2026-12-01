@@ -1675,6 +1675,37 @@ class AIUsageTests(Temp):
         self.assertEqual(costs.estimate(windows, now), {'session': 2.0, 'weekly': 4.0})
         self.assertEqual(costs.read_to[str(log)][0], log.stat().st_size - len('{"partial'))
 
+    def test_claude_costs_search_all_folders_only_now_and_then(self):
+        """Between full searches for transcripts (every COST_LIST_EVERY), a look finds a new session's
+        transcript in the newest folders without walking every folder again."""
+        import json
+        import time
+        from unittest import mock
+        from dockline import ai
+        root = self.folder / '.claude' / 'projects'
+        (root / 'old').mkdir(parents=True)
+        now = time.time()
+
+        def reply(mid, out):
+            return json.dumps({'type': 'assistant', 'timestamp': now - 60,
+                               'message': {'id': mid, 'model': 'claude-opus-5-5',
+                                           'usage': {'input_tokens': 0, 'output_tokens': out}}}) + '\n'
+
+        (root / 'old' / 'a.jsonl').write_text(reply('a', 50_000), 'utf-8')
+        costs = ai.ClaudeCosts(root)
+        windows = [{'key': 'session', 'resets_at': now + 3600}]
+        searches = []
+        full = costs._files
+        with mock.patch.object(costs, '_files', lambda: searches.append(1) or full()):
+            self.assertEqual(costs.estimate(windows, now), {'session': 1.0})
+            (root / 'new').mkdir()
+            (root / 'new' / 'b.jsonl').write_text(reply('b', 50_000), 'utf-8')
+            self.assertEqual(costs.estimate(windows, now), {'session': 2.0})
+            self.assertEqual(len(searches), 1)
+            costs._listed_at -= ai.COST_LIST_EVERY
+            self.assertEqual(costs.estimate(windows, now), {'session': 2.0})
+            self.assertEqual(len(searches), 2)
+
     def test_gemini_reply_cost_and_transcripts(self):
         """Antigravity transcripts are priced per model (Gemini and Claude) and summed per window."""
         import json
