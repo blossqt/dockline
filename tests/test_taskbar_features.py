@@ -3210,5 +3210,14 @@ class MediaAndAppLinksTests(Temp):
         self.assertEqual(runs, [ai.CREATE_NO_WINDOW], 'once, without a window')
 
 
+    def test_each_display_is_asked_for_its_own_front_window(self):
+        from dockline import win
+        for device in [None, *win.monitors()]:
+            hwnd, info = win.front_on_display(os.getpid(), device)
+            self.assertIsInstance(win.full_screen_in_front(os.getpid(), device), bool)
+            if hwnd:
+                self.assertIsNotNone(info, 'a front window comes with its display')
+
+
 if __name__ == '__main__':
     unittest.main()
