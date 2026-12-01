@@ -2989,7 +2989,8 @@ class AppIconTests(Temp):
         windows = [win.Window(hwnd, f'Window {hwnd}', 40, self.EDGE) for hwnd in ids]
         self.patched(window_app_ids=lambda found: {w.hwnd: ids[w.hwnd] for w in found},
                      app_windows=lambda pid: windows,
-                     taskbar_settings=lambda: (True, 0))       # pins show on every dock, whatever this PC's setting
+                     taskbar_settings=lambda: (True, 0),       # pins show on every dock, whatever this PC's setting
+                     web_app_server=lambda window, app_id: '')  # not this PC's real Homework Hub
         real = shortcuts.web_app_shortcut
         shortcuts.web_app_shortcut = lambda app_id: ''        # nothing from this PC's Start menu
         self.addCleanup(setattr, shortcuts, 'web_app_shortcut', real)
@@ -3046,6 +3047,44 @@ class AppIconTests(Temp):
         self.assertTrue(shortcuts.web_app_matches(pin, 'MSEdge.127.0.0.1_/'))
         self.assertFalse(shortcuts.web_app_matches(pin, 'MSEdge.127.0.0.2_/'))
         self.assertFalse(shortcuts.web_app_matches(pin, 'MSEdge'))
+        dock.deleteLater()
+
+    def test_the_program_serving_a_local_web_app_is_found(self):
+        server = r'C:\Users\me\homework-hub\dist\HomeworkHub.exe'
+        other = r'C:\Tools\devserver.exe'
+        paths = {40: self.EDGE, 41: self.EDGE, 50: server, 60: other, 4: r'C:\Windows\System32\svchost.exe'}
+        self.patched(process_path=lambda pid: paths.get(pid, ''))
+        ip = 127 | (1 << 24)                                  # 127.0.0.1, first byte first
+        listen = [(2, ip, 5000, 0, 0, 50), (2, ip, 135, 0, 0, 4), (2, ip, 8080, 0, 0, 60)]
+        edge_to = lambda port, pid=41: (5, ip, 60000 + port % 1000, ip, port, pid)    # noqa: E731
+        self.assertEqual(win.local_server(self.EDGE, 'Homework Hub', listen + [edge_to(5000)]), server)
+        self.assertEqual(win.local_server(self.EDGE, 'Some page', listen + [edge_to(135)]), '')   # Windows'
+        self.assertEqual(win.local_server(self.EDGE, 'Homework Hub', listen), server)     # idle page: by name
+        self.assertEqual(win.local_server(self.EDGE, 'Some page', listen), '')            # no name to go by
+        both = listen + [edge_to(5000), edge_to(8080)]
+        self.assertEqual(win.local_server(self.EDGE, 'Homework Hub', both), server)       # named like the title
+        self.assertEqual(win.local_server(self.EDGE, 'Some page', both), '')              # no telling which
+        self.assertEqual(win.local_server(self.EDGE, 'x', listen + [edge_to(5000, pid=60)]), '')  # not Edge's
+
+    def test_a_local_web_app_sits_on_its_programs_tile_with_its_icon(self):
+        explorer = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'explorer.exe')   # stands in for the server
+        self.edge_windows({701: 'MSEdge.127.0.0.1_/', 702: 'MSEdge'})
+        self.patched(web_app_server=lambda window, app_id: explorer)
+        dock = self.make()
+        dock.cfg['pinned'] = [self.EDGE, explorer]
+        tile = self.apps(dock)
+        tile.refresh()
+        by_path = {g.path.lower(): [w.hwnd for w in g.windows] for g in tile.groups}
+        self.assertEqual(by_path, {self.EDGE.lower(): [702], explorer.lower(): [701]})
+        group = next(g for g in tile.groups if g.web)
+        self.assertFalse(tile.browser_only(group))
+        self.assertEqual(tile.app_name(group), 'Window 701')
+        self.patched(app_id_of=lambda window: ('MSEdge.127.0.0.1_/', False), app_id_image=lambda app_id, size: None,
+                     window_icon=lambda hwnd: 0)
+        pixmap = tile.icon_for(group)
+        from dockline import motion
+        wanted = round(round(dock.tile_height * motion.MAGNIFY * tile.ICON) * tile.devicePixelRatioF())
+        self.assertEqual(pixmap.width(), wanted)          # the program's large icon, not the page's 32 px one
         dock.deleteLater()
 
     def test_a_web_app_shows_its_windows_icon_not_the_browsers(self):

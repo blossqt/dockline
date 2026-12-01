@@ -614,7 +614,7 @@ class AppsTile(Tile):
     def new_window(self, index: int) -> None:
         """Middle-click or Shift+click: another window of the app, as on the taskbar."""
         group = self.groups[index] if 0 <= index < len(self.groups) else None
-        if group is not None and group.path and not (group.web and not group.path.lower().endswith('.lnk')):
+        if group is not None and group.path and not self.browser_only(group):
             _open(group.path)
             self.launch(self.keys[index])
 
@@ -804,6 +804,12 @@ class AppsTile(Tile):
         return self.app_name(group)
 
     @staticmethod
+    def browser_only(group: win.Group) -> bool:
+        """A web app known only by its browser (no shortcut, no program of its own): the browser is
+        not it, to start, pin or end."""
+        return group.web and bool(group.windows) and group.path.lower() == group.windows[0].path.lower()
+
+    @staticmethod
     def app_name(group: win.Group) -> str:
         """An app's name: its shortcut's or program's, or a web app's window title when it has no
         shortcut (its program is the browser)."""
@@ -836,8 +842,15 @@ class AppsTile(Tile):
             path = window.path
             if web:                               # a web app (Homework Hub in Edge): never the browser's tile
                 pin = next((p for p in web_pins if shortcuts.web_app_matches(p, app_id)), '')
-                path = pin or shortcuts.web_app_shortcut(app_id) or window.path
-                key = pin.lower() if pin else f'{key}|{app_id.lower()}'
+                server = '' if pin else win.web_app_server(window, app_id)   # the program serving its page
+                path = pin or server or shortcuts.web_app_shortcut(app_id) or window.path
+                if pin:
+                    key = pin.lower()
+                elif server:                      # on the program's own tile, or the pin that starts it
+                    key = server.lower() if server.lower() in groups else program_pins.get(server.lower(),
+                                                                                          server.lower())
+                else:
+                    key = f'{key}|{app_id.lower()}'
             elif app_id:                          # one of several apps in one program: a tile of its own
                 key = f'{key}|{app_id.lower()}'
             elif key not in groups:
@@ -937,6 +950,9 @@ class AppsTile(Tile):
         path = group.path
         if pixmap is None and path.lower().endswith('.lnk'):
             pixmap, path = self.shortcut_icon(path, size, ratio)
+        if pixmap is None and web and group.windows and path.lower().endswith('.exe') \
+                and path.lower() != group.windows[0].path.lower() and win.has_own_icon(path):
+            pixmap = self.file_pixmap(path, 0, size, ratio)      # the program serving it (HomeworkHub.exe)
         if pixmap is None and app_id and not packaged and group.windows:
             # An app that names itself apart from its program: its Start entry's icon if it has one,
             # as the taskbar shows; with none (an Overwolf app), its window's, if that is a large one.
@@ -1416,7 +1432,7 @@ class AppsTile(Tile):
         program = shortcuts.program_of(group.path) if group.path else ''
         if not program and group.windows and group.windows[0].path.lower().endswith('.exe'):
             program = group.windows[0].path
-        loose_web = group.web and not group.path.lower().endswith('.lnk')
+        loose_web = self.browser_only(group)
         if loose_web:            # a web app with no shortcut: the browser is not it, to start or pin
             program = ''
         if group.path and not loose_web:
