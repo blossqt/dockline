@@ -60,7 +60,7 @@ from dataclasses import dataclass, replace
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation,
                             QRect, QRectF, QSize, QSizeF, Qt, QSequentialAnimationGroup, QTimer, QVariantAnimation, Signal)
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QGuiApplication, QImage, QImageReader, QLinearGradient,
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QGuiApplication, QImage, QImageIOHandler, QImageReader, QLinearGradient,
                            QFontMetricsF, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion,
                            QTextLayout)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox,
@@ -617,6 +617,7 @@ def _engine_process() -> bool:
 
 
 _desk_picture: tuple = ((), None)     # (path, when written), the picture as read
+_DESK_PICTURE_FOR = 10_000           # ms the picture is kept after drawing a part: the parts are kept instead
 _desk_parts: dict = {}               # a part of the desktop asked for -> (how it was drawn, the image)
 
 
@@ -654,21 +655,49 @@ def desktop_under(screen, native: QRect) -> QImage | None:
     kept = _desk_parts.get(key)
     if kept is not None and kept[0] == how:
         return kept[1]
+    monitors = [QRect(*r) for r in screens]
     if _desk_picture[0] != seen:
         picture = None
         if path:
             reader = QImageReader(path)
             reader.setAutoTransform(True)
+            _read_small(reader, style, tiled, monitors)
             picture = reader.read()
             if picture.isNull():
                 return None
         _desk_picture = (seen, picture)
-    part = _draw_desktop(_desk_picture[1], style, tiled, ground, [QRect(*r) for r in screens], native)
+        QTimer.singleShot(_DESK_PICTURE_FOR, _forget_desk_picture)
+    part = _draw_desktop(_desk_picture[1], style, tiled, ground, monitors, native)
     part.setDevicePixelRatio(screen.devicePixelRatio())
     if len(_desk_parts) > 8:
         _desk_parts.clear()
     _desk_parts[key] = (how, part)
     return part
+
+
+def _forget_desk_picture() -> None:
+    """The whole picture, read, is let go once the bars have drawn their parts of it: kept, a photo
+    wallpaper held 100 MB and more for nothing (Dockline 0.5.60, 2026-12-01)."""
+    global _desk_picture
+    _desk_picture = ((), None)
+
+
+def _read_small(reader: QImageReader, style: str, tiled: str, monitors: list) -> None:
+    """Read the picture no bigger than the screens show it (fill, fit, stretch, span): a 6K photo
+    on 1440p screens is drawn at a quarter of its pixels anyway, and its glass is blurred."""
+    size = reader.size()
+    if tiled == '1' or style == '0' or not size.isValid() or not monitors \
+            or reader.transformation() != QImageIOHandler.TransformationNone:
+        return
+    areas = list(monitors)
+    if style == '22':
+        whole = QRect(monitors[0])
+        for m in monitors:
+            whole = whole.united(m)
+        areas = [whole]
+    scale = max(max(a.width() / size.width(), a.height() / size.height()) for a in areas)
+    if scale < 1.0:
+        reader.setScaledSize(QSize(max(1, math.ceil(size.width() * scale)), max(1, math.ceil(size.height() * scale))))
 
 
 def _draw_desktop(picture: QImage | None, style: str, tiled: str, ground: QColor, monitors: list,
