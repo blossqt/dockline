@@ -701,6 +701,8 @@ def _letters(text: str) -> str:
 def local_server(browser: str, title: str = '', connections=None) -> str:
     """The program serving the pages a browser has open on this PC's own address (127.x): its file,
     or '' when there is none or no telling which (several, none named like the window's title).
+    The browser drops its connection once the page is idle; then the one program listening on
+    this PC that is named like the window's title (HomeworkHub.exe, "Homework Hub") is taken.
     Browsers and Windows' own services are never it."""
     if connections is None:
         try:
@@ -712,39 +714,52 @@ def local_server(browser: str, title: str = '', connections=None) -> str:
     for state, local_addr, local_port, _remote, _rport, pid in connections:
         if state == 2 and (local_addr & 0xFF) in (0, 127):                     # MIB_TCP_STATE_LISTEN
             listening.setdefault(local_port, pid)
+    windows_folder = os.environ.get('WINDIR', r'C:\Windows').lower() + '\\'
+
+    def server_at(port: int) -> str:
+        server = process_path(listening[port])
+        if not server or server.lower() == browser or listening[port] == os.getpid() \
+                or os.path.basename(server).lower() in _NOT_SERVERS or server.lower().startswith(windows_folder):
+            return ''
+        return server
+
+    def named(found: set) -> set:
+        stems = {f: _letters(os.path.splitext(os.path.basename(f))[0]) for f in found}
+        hits = [f for f, stem in stems.items() if len(stem) >= 4 and stem in _letters(title)]
+        return set(hits) if len(hits) == 1 else set()
+
     found = set()
     for state, _local, _lport, remote_addr, remote_port, pid in connections:
         if state != 5 or remote_addr & 0xFF != 127 or remote_port not in listening:   # ESTABLISHED
             continue
-        if process_path(pid).lower() != browser:
-            continue
-        server = process_path(listening[remote_port])
-        name = os.path.basename(server).lower()
-        if server and server.lower() != browser and name not in _NOT_SERVERS \
-                and not server.lower().startswith(os.environ.get('WINDIR', r'C:\Windows').lower() + '\\') \
-                and listening[remote_port] != os.getpid():
-            found.add(server)
-    if len(found) > 1:
-        named = [f for f in found if _letters(os.path.splitext(os.path.basename(f))[0]) in _letters(title)]
-        found = set(named) if len(named) == 1 else set()
+        if process_path(pid).lower() == browser and server_at(remote_port):
+            found.add(server_at(remote_port))
+    if not found:                                      # the page is idle: by name alone
+        found = named({s for s in map(server_at, listening) if s})
+    elif len(found) > 1:
+        found = named(found)
     return found.pop() if found else ''
 
 
 _NOT_SERVERS = {'msedge.exe', 'chrome.exe', 'brave.exe', 'firefox.exe', 'opera.exe', 'vivaldi.exe',
                 'msedgewebview2.exe', 'svchost.exe', 'system'}
-_servers: dict[str, tuple[float, str]] = {}
+_servers: dict[tuple[str, int], tuple[float, str]] = {}
 
 
 def web_app_server(window: 'Window', app_id: str) -> str:
     """local_server() for a web app's window on a page of this PC's own (an AppUserModelID such as
-    MSEdge.127.0.0.1_/ or MSEdge.localhost_/), looked for again at most every 20 seconds."""
+    MSEdge.127.0.0.1_/ or MSEdge.localhost_/). Once found it is kept for that window; while not
+    found it is looked for again at most every 20 seconds."""
     host = app_id.lower().partition('.')[2]
     if not (host.startswith('127.') or host.startswith('localhost_')):
         return ''
     now = time.monotonic()
-    known = _servers.get(app_id.lower())
-    if known is None or now - known[0] > 20:
-        known = _servers[app_id.lower()] = (now, local_server(window.path, window.title))
+    key = (app_id.lower(), window.hwnd)
+    known = _servers.get(key)
+    if known is None or (not known[1] and now - known[0] > 20):
+        if len(_servers) > 64:
+            _servers.clear()
+        known = _servers[key] = (now, local_server(window.path, window.title))
     return known[1]
 
 

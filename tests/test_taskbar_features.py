@@ -3058,8 +3058,9 @@ class AppIconTests(Temp):
         listen = [(2, ip, 5000, 0, 0, 50), (2, ip, 135, 0, 0, 4), (2, ip, 8080, 0, 0, 60)]
         edge_to = lambda port, pid=41: (5, ip, 60000 + port % 1000, ip, port, pid)    # noqa: E731
         self.assertEqual(win.local_server(self.EDGE, 'Homework Hub', listen + [edge_to(5000)]), server)
-        self.assertEqual(win.local_server(self.EDGE, 'Homework Hub', listen + [edge_to(135)]), '')   # Windows'
-        self.assertEqual(win.local_server(self.EDGE, 'Homework Hub', listen), '')         # nothing connected
+        self.assertEqual(win.local_server(self.EDGE, 'Some page', listen + [edge_to(135)]), '')   # Windows'
+        self.assertEqual(win.local_server(self.EDGE, 'Homework Hub', listen), server)     # idle page: by name
+        self.assertEqual(win.local_server(self.EDGE, 'Some page', listen), '')            # no name to go by
         both = listen + [edge_to(5000), edge_to(8080)]
         self.assertEqual(win.local_server(self.EDGE, 'Homework Hub', both), server)       # named like the title
         self.assertEqual(win.local_server(self.EDGE, 'Some page', both), '')              # no telling which
