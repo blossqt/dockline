@@ -339,6 +339,74 @@ def install(app) -> None:
     _wall_watch.timeout.connect(_look_at_wall)
     _wall_watch.start()
     QTimer.singleShot(_WARM_AFTER + 500, _look_at_wall)
+    _watch_rest(app)
+
+
+# --------------------------------------------------------------------------- memory at rest
+#
+# An app at rest - none of its windows in use, none opening or closing - gives Windows back the
+# memory it is not using: what Python and Qt set up at start and never touch again, the pictures
+# of windows since closed. Task Manager's Memory column fell from 25 MB to 3-8 MB for Hanami, Keytap
+# and Dropshift (2026-12-01). Pages it touches again come back from memory Windows still holds, in
+# microseconds each, so a window opening later opens as quickly.
+
+_REST_LOOK = 10_000         # ms between looks at whether the app is at rest
+_REST_AFTER = 30.0          # s at rest before its memory is given back
+_REST_AGAIN = 600.0         # s, and again this often while it stays at rest
+_rest_watch = None
+_rest_state: dict = {}
+
+
+def _in_use(app) -> tuple:
+    """What says the app is being used, as a value that changes when that does: its active window,
+    an open pop-up, and the windows it shows."""
+    active, popup = app.activeWindow(), app.activePopupWidget()
+    shown = frozenset(id(w) for w in app.topLevelWidgets() if w.isVisible())
+    return (active is not None or popup is not None, shown)
+
+
+def _watch_rest(app) -> None:
+    global _rest_watch
+    if os.environ.get('SUITE_TRIM') == '0' or QGuiApplication.platformName() != 'windows':
+        return
+    _rest_state.update(seen=None, since=time.monotonic(), trimmed=0.0)
+    _rest_watch = QTimer(app)
+    _rest_watch.setInterval(_REST_LOOK)
+    _rest_watch.timeout.connect(lambda: _rest_tick(app))
+    _rest_watch.start()
+
+
+def _rest_tick(app, now: float | None = None) -> bool:
+    """Give memory back when the app has been at rest long enough: True when it did."""
+    now = time.monotonic() if now is None else now
+    try:
+        seen = _in_use(app)
+    except RuntimeError:
+        return False
+    if seen != _rest_state.get('seen') or seen[0]:
+        _rest_state.update(seen=seen, since=now, trimmed=0.0)
+        return False
+    if now - _rest_state['since'] < _REST_AFTER:
+        return False
+    if _rest_state['trimmed'] and now - _rest_state['trimmed'] < _REST_AGAIN:
+        return False
+    _rest_state['trimmed'] = now
+    give_back_memory()
+    return True
+
+
+def give_back_memory() -> None:
+    """Hand Windows back the memory the app is not using now (its working set: it stays committed,
+    and comes back on touch) - on a thread of its own, so the windows' thread never waits on it."""
+    def trim() -> None:
+        try:
+            kernel = ctypes.WinDLL('kernel32')
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+            kernel.SetProcessWorkingSetSize(kernel.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except (AttributeError, OSError):
+            pass
+    threading.Thread(target=trim, name='suite-rest', daemon=True).start()
 
 
 def leave(code: int) -> int:
