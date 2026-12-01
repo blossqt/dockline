@@ -3209,9 +3209,10 @@ class MediaAndAppLinksTests(Temp):
             def communicate(self, timeout=None):
                 return b'', b''
 
-        old = ai.shutil.which, ai.subprocess.Popen, ai._full_screen_anywhere
+        old = ai.shutil.which, ai.subprocess.Popen, ai._full_screen_anywhere, ai._held_in
         ai.shutil.which = lambda name: 'agy.exe'
         ai.subprocess.Popen = Done
+        ai._held_in = lambda job, proc: True
         ai._agy_renewal['at'] = -1e9
         try:
             ai._full_screen_anywhere = lambda: True
@@ -3221,15 +3222,25 @@ class MediaAndAppLinksTests(Temp):
             ai._refresh_antigravity_cli_token()
             ai._refresh_antigravity_cli_token()
         finally:
-            ai.shutil.which, ai.subprocess.Popen, ai._full_screen_anywhere = old
+            ai.shutil.which, ai.subprocess.Popen, ai._full_screen_anywhere, ai._held_in = old
             ai._agy_renewal['at'] = -1e9
         self.assertEqual(len(runs), 1, 'once, not on every look')
-        self.assertEqual(runs[0]['creationflags'], ai.CREATE_NO_WINDOW)
+        self.assertEqual(runs[0]['creationflags'], ai.CREATE_NO_WINDOW | ai.CREATE_SUSPENDED, 'paused until in its job')
         self.assertEqual(runs[0]['env']['AGY_CLI_DISABLE_AUTO_UPDATE'], '1')
+        # for real: a process in the job can't start one of its own
+        import ctypes, sys
         job = ai._closing_job()
         self.assertTrue(job)
-        import ctypes
-        ctypes.windll.kernel32.CloseHandle(job)
+        child = ai.subprocess.Popen([sys.executable, '-c', 'import subprocess,sys\n'
+                                     'try:\n subprocess.run([sys.executable,"-c","0"],creationflags=0x08000000)\n'
+                                     ' print("started")\nexcept OSError:\n print("refused")'],
+                                    stdout=ai.subprocess.PIPE, creationflags=ai.CREATE_NO_WINDOW | ai.CREATE_SUSPENDED)
+        try:
+            self.assertTrue(ai._held_in(job, child))
+            out, _ = child.communicate(timeout=20)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(job)
+        self.assertIn(b'refused', out)
 
 
     def test_each_display_is_asked_for_its_own_front_window(self):
