@@ -3231,7 +3231,8 @@ class MediaAndAppLinksTests(Temp):
         import ctypes, sys
         job = ai._closing_job()
         self.assertTrue(job)
-        child = ai.subprocess.Popen([sys.executable, '-c', 'import subprocess,sys\n'
+        python = getattr(sys, '_base_executable', sys.executable)   # a venv's python.exe is a launcher
+        child = ai.subprocess.Popen([python, '-c', 'import subprocess,sys\n'
                                      'try:\n subprocess.run([sys.executable,"-c","0"],creationflags=0x08000000)\n'
                                      ' print("started")\nexcept OSError:\n print("refused")'],
                                     stdout=ai.subprocess.PIPE, creationflags=ai.CREATE_NO_WINDOW | ai.CREATE_SUSPENDED)
