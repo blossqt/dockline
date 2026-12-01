@@ -59,8 +59,8 @@ from ctypes import wintypes
 from dataclasses import dataclass, replace
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation,
-                            QRect, QRectF, QSize, Qt, QSequentialAnimationGroup, QTimer, QVariantAnimation, Signal)
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QGuiApplication, QImage, QLinearGradient,
+                            QRect, QRectF, QSize, QSizeF, Qt, QSequentialAnimationGroup, QTimer, QVariantAnimation, Signal)
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QGuiApplication, QImage, QImageReader, QLinearGradient,
                            QFontMetricsF, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion,
                            QTextLayout)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox,
@@ -545,18 +545,180 @@ def walled(color: QColor) -> QColor:
 
 
 def _wallpaper() -> str:
-    """The desktop picture's file: Wallpaper Engine's picture of its wallpaper, when it has one
-    chosen (it draws the desktop itself, and Windows' own setting stays the default picture -
-    as on this PC), else Windows' ('' for a plain colour)."""
-    engine = _engine_wallpaper()
-    if engine:
-        return engine
+    """The desktop picture's file: Wallpaper Engine's picture of its wallpaper, when it is running
+    with one chosen (it draws the desktop itself, and Windows' own setting stays the default
+    picture), else Windows' ('' for a plain colour). Its config keeps naming a wallpaper after it
+    is closed, when Windows' picture shows again (2026-12-01)."""
+    engine = _engine_wallpaper() if _engine_running() else ''
+    return engine or _windows_wallpaper()
+
+
+def _windows_wallpaper() -> str:
+    """Windows' own desktop picture's file ('' for a plain colour): the one chosen, or - gone, or a
+    slideshow's - the copy Windows keeps of the picture it shows."""
     buffer = ctypes.create_unicode_buffer(520)
     try:
         ctypes.windll.user32.SystemParametersInfoW(0x0073, len(buffer), buffer, 0)    # SPI_GETDESKWALLPAPER
     except (AttributeError, OSError):
         return ''
-    return buffer.value
+    path = buffer.value
+    if path and not os.path.isfile(path):
+        kept = os.path.join(os.environ.get('APPDATA', ''), 'Microsoft', 'Windows', 'Themes', 'TranscodedWallpaper')
+        path = kept if os.path.isfile(kept) else ''
+    return path
+
+
+_ENGINE_EXES = ('wallpaper32.exe', 'wallpaper64.exe')
+
+
+_engine_seen: tuple = (-1e9, False)    # (when, running) - looked at no more than every few seconds
+
+
+def _engine_running() -> bool:
+    """Whether Wallpaper Engine is running (drawing the desktop)."""
+    global _engine_seen
+    if time.monotonic() - _engine_seen[0] < 5:
+        return _engine_seen[1]
+    running = _engine_process()
+    _engine_seen = (time.monotonic(), running)
+    return running
+
+
+def _engine_process() -> bool:
+    class Entry(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD), ('pid', wintypes.DWORD),
+                    ('heap', ctypes.c_void_p), ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                    ('parent', wintypes.DWORD), ('priority', ctypes.c_long), ('flags', wintypes.DWORD),
+                    ('exe', ctypes.c_wchar * 260)]
+    try:
+        kernel = ctypes.WinDLL('kernel32')
+        kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    except (AttributeError, OSError):
+        return False
+    snap = kernel.CreateToolhelp32Snapshot(0x2, 0)                  # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return False
+    entry = Entry()
+    entry.size = ctypes.sizeof(Entry)
+    found = False
+    try:
+        more = kernel.Process32FirstW(snap, ctypes.byref(entry))
+        while more:
+            if entry.exe.lower() in _ENGINE_EXES:
+                found = True
+                break
+            more = kernel.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snap)
+    return found
+
+
+_desk_picture: tuple = ((), None)     # (path, when written), the picture as read
+_desk_parts: dict = {}               # a part of the desktop asked for -> (how it was drawn, the image)
+
+
+def desktop_under(screen, native: QRect) -> QImage | None:
+    """What Windows' desktop shows in a part of the screen (in Windows' own pixels), drawn from its
+    picture and how it is placed (fill, fit, stretch, centre, span or tile) - whatever windows are
+    over it, the bar itself included. A window nothing ever goes behind (kept clear: the docked
+    Dockline) takes its glass from this, so it shows the wallpaper as it is now, not as it was when
+    the window came in (a tan smear of a wallpaper long gone, 2026-12-01). None when it can't be
+    known: Wallpaper Engine draws the desktop, or not on Windows."""
+    if QGuiApplication.platformName() != 'windows' or native.isEmpty() or _engine_running():
+        return None
+    global _desk_picture
+    path = _windows_wallpaper()
+    try:
+        seen = (path, os.path.getmtime(path)) if path else ('', 0)
+    except OSError:
+        seen = (path, 0)
+    style, tiled, ground = '10', '0', None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Control Panel\Desktop') as key:
+            style = str(winreg.QueryValueEx(key, 'WallpaperStyle')[0]).strip() or '10'
+            tiled = str(winreg.QueryValueEx(key, 'TileWallpaper')[0]).strip() or '0'
+    except (OSError, ImportError):
+        pass
+    try:
+        bgr = ctypes.windll.user32.GetSysColor(1)                   # COLOR_DESKTOP, round the picture
+        ground = QColor(bgr & 0xFF, (bgr >> 8) & 0xFF, (bgr >> 16) & 0xFF)
+    except (AttributeError, OSError):
+        ground = QColor(0, 0, 0)
+    screens = tuple((_native(s, s.geometry()).getRect()) for s in QGuiApplication.screens())
+    how = (seen, style, tiled, ground.rgb(), screens, screen.devicePixelRatio())
+    key = native.getRect()
+    kept = _desk_parts.get(key)
+    if kept is not None and kept[0] == how:
+        return kept[1]
+    if _desk_picture[0] != seen:
+        picture = None
+        if path:
+            reader = QImageReader(path)
+            reader.setAutoTransform(True)
+            picture = reader.read()
+            if picture.isNull():
+                return None
+        _desk_picture = (seen, picture)
+    part = _draw_desktop(_desk_picture[1], style, tiled, ground, [QRect(*r) for r in screens], native)
+    part.setDevicePixelRatio(screen.devicePixelRatio())
+    if len(_desk_parts) > 8:
+        _desk_parts.clear()
+    _desk_parts[key] = (how, part)
+    return part
+
+
+def _draw_desktop(picture: QImage | None, style: str, tiled: str, ground: QColor, monitors: list,
+                  native: QRect) -> QImage:
+    """A part of the desktop (native, in Windows' pixels) as Windows draws its picture over the
+    screens (monitors): WallpaperStyle 10 fill, 6 fit, 2 stretch, 0 centre, 22 span, or tiled from
+    the main screen's corner; ground round it."""
+    monitor = next((m for m in monitors if m.contains(native.center())), None) \
+        or next((m for m in monitors if m.intersects(native)), native)
+    part = QImage(native.size(), QImage.Format_RGB32)
+    part.fill(ground)
+    if picture is not None and not picture.isNull():
+        painter = QPainter(part)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.translate(-native.x(), -native.y())
+        size = QSizeF(picture.size())
+        if tiled == '1':
+            corner = QPoint(0, 0)                                   # tiles from the main screen's corner
+            span = monitor.united(native)
+            w, h = picture.width(), picture.height()
+            x0 = corner.x() + math.floor((span.left() - corner.x()) / w) * w
+            y0 = corner.y() + math.floor((span.top() - corner.y()) / h) * h
+            for y in range(y0, span.bottom() + 1, h):
+                for x in range(x0, span.right() + 1, w):
+                    painter.drawImage(QPoint(x, y), picture)
+        else:
+            area = QRectF(monitor)
+            if style == '22':                                       # span: across all the screens
+                for m in monitors:
+                    area = area.united(QRectF(m))
+            if style == '2':                                        # stretch
+                target = area
+            elif style == '0':                                      # centre, at its own size
+                target = QRectF(QPointF(0, 0), size)
+            else:
+                grow = min if style == '6' else max                 # fit: all of it shows; fill, span: no gaps
+                scale = grow(area.width() / size.width(), area.height() / size.height())
+                target = QRectF(QPointF(0, 0), size * scale)
+            target.moveCenter(area.center())
+            painter.setClipRect(QRectF(monitor) if style != '22' else area)
+            painter.drawImage(target, picture)
+        painter.end()
+    return part
+
+
+def _refresh_kept_clear() -> None:
+    """The wallpaper changed: windows that keep what they saw behind them (kept clear) look again."""
+    for window in QApplication.topLevelWidgets():
+        if window.property(_KEPT_CLEAR) and window.isVisible() and _screen_glass(window):
+            _capture_later(window, True)
 
 
 def _engine_wallpaper() -> str:
@@ -595,7 +757,10 @@ def _look_at_wall() -> None:
         seen = (path, 0)
     if seen == _wall_seen:
         return
+    first = not _wall_seen
     _wall_seen = seen
+    if not first:
+        _refresh_kept_clear()
     color = None
     if path:
         picture = QImage(path)
@@ -2089,7 +2254,16 @@ def _capture(window: QWidget) -> None:
     if not shot.isNull():
         framed = not _painted(window)
         window._suite_box = window.frameGeometry()
-        clean = _clean(shot.toImage(), got, want, _drag_images(_native(screen, got)))
+        image = shot.toImage()
+        desktop, covered = None, None
+        if window.property(_KEPT_CLEAR) and not framed:
+            desktop = desktop_under(screen, _native(screen, got))
+            if desktop is not None and desktop.size() != image.size():
+                desktop = desktop.scaled(image.size())
+                desktop.setDevicePixelRatio(image.devicePixelRatio())
+            covered = window.frameGeometry().adjusted(-_SHADOW, -_SHADOW, _SHADOW, _SHADOW)
+        clean = _clean(image, got, want, _drag_images(_native(screen, got)), covered,
+                       kept_clear=desktop is not None, desktop=desktop)
         _took(window, *_made(clean, want, want, _BLUR, framed, True, margin),
               clean=None if framed else clean)
 
@@ -2104,18 +2278,27 @@ def _heal_in(shot: QImage, origin: QPoint, rects) -> QImage:
 
 
 def _clean(shot, got: QRect, want: QRect, dragged: list = (), covered: QRect | None = None,
-           before: QImage | None = None, before_at: QPoint | None = None, kept_clear: bool = False) -> QImage:
+           before: QImage | None = None, before_at: QPoint | None = None, kept_clear: bool = False,
+           desktop: QImage | None = None) -> QImage:
     """A shot of the screen (a QImage), on any thread, as the glass wants it: the images of anything
     being dragged taken out (dragged, in its pixels: _heal), where the window is on screen (covered,
     with its shadow) filled in from its last clean shot (before, of the screen from before_at) - or
     healed from around it when the scene behind changed meanwhile (never, kept_clear: nothing goes
     behind that window, whatever comes and goes around it) - and only then made up past any
-    screen edge to the size wanted (so the window itself is never stretched beyond the edge)."""
+    screen edge to the size wanted (so the window itself is never stretched beyond the edge).
+    desktop: kept clear, what the desktop shows there (desktop_under, as big as shot), which
+    fills it in rather than the last shot."""
     if dragged:
         shot = _heal(shot, dragged)
     if covered is not None:
         on_screen = covered.intersected(got)
-        if not on_screen.isEmpty():
+        if not on_screen.isEmpty() and kept_clear and desktop is not None \
+                and desktop.size() == shot.size():
+            painter = QPainter(shot)
+            painter.setClipRect(QRectF(on_screen.translated(-got.topLeft())))
+            painter.drawImage(QPointF(0, 0), desktop)
+            painter.end()
+        elif not on_screen.isEmpty():
             reused = QRect()
             if before is not None and before_at is not None:
                 b_dpr = before.devicePixelRatio()
@@ -2301,6 +2484,7 @@ def _capture_later(window: QWidget, final: bool) -> bool:
     box = prev_box.united(now_box)
     before, before_at = getattr(window, '_suite_clean', None), getattr(window, '_suite_clean_at', None)
     kept_clear = bool(window.property(_KEPT_CLEAR))
+    desktop = desktop_under(screen, native) if kept_clear and not framed else None
     ref = weakref.ref(window)
 
     def make(image):
@@ -2309,7 +2493,7 @@ def _capture_later(window: QWidget, final: bool) -> bool:
             live_box = _logical_window(hwnd, origin, dpr)
             both = box.united(live_box) if live_box is not None else box
             covered = both.adjusted(-_SHADOW, -_SHADOW, _SHADOW, _SHADOW)
-        clean = _clean(image, got, want, _drag_images(native), covered, before, before_at, kept_clear)
+        clean = _clean(image, got, want, _drag_images(native), covered, before, before_at, kept_clear, desktop)
         return _made(clean, want, want, blur, framed, tone, margin), None if framed else clean
 
     def then(made):
