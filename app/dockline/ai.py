@@ -397,12 +397,76 @@ def _refresh_antigravity_cli_token() -> bool:
     mono = time.monotonic()
     if mono - _agy_renewal['at'] < AGY_RENEW_GAP:    # not again on every look while it can't renew
         return False
+    if _full_screen_anywhere():                      # never while a game or video is up on any display
+        return False
     _agy_renewal['at'] = mono
+    # agy starts its own updater in the background, which runs agy again with a console of its own:
+    # Windows Terminal opened for it for a moment, took the focus, and pulled the user out of a game
+    # about once an hour (2026-12-01). So the updater is switched off for this run, and everything
+    # agy starts is ended with it (a job it can't leave).
+    env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE='1')
+    job = _closing_job()
     try:
-        res = subprocess.run([exe, 'models'], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
-        return res.returncode == 0
+        proc = subprocess.Popen([exe, 'models'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, env=env, creationflags=CREATE_NO_WINDOW)
+        if job:
+            ctypes.windll.kernel32.AssignProcessToJobObject(job, int(proc._handle))
+        try:
+            proc.communicate(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return False
+        return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+    finally:
+        if job:
+            ctypes.windll.kernel32.CloseHandle(job)  # ends whatever agy left running
+
+
+def _full_screen_anywhere() -> bool:
+    try:
+        from . import win
+        return any(win.full_screen_in_front(os.getpid(), device) for device in win.monitors())
+    except Exception:
+        return False
+
+
+class _JobLimits(ctypes.Structure):
+    _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
+                ('SchedulingClass', wintypes.DWORD)]
+
+
+class _JobLimitsEx(ctypes.Structure):
+    _fields_ = [('Basic', _JobLimits), ('Io', ctypes.c_uint64 * 6), ('ProcessMemoryLimit', ctypes.c_size_t),
+                ('JobMemoryLimit', ctypes.c_size_t), ('PeakProcessMemoryUsed', ctypes.c_size_t),
+                ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+
+def _closing_job() -> int:
+    """A job whose processes all end when it is closed, and which they can't break away from; 0 if
+    Windows would not make one."""
+    try:
+        k = ctypes.windll.kernel32
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        job = k.CreateJobObjectW(None, None)
+        if not job:
+            return 0
+        limits = _JobLimitsEx()
+        limits.Basic.LimitFlags = 0x2000             # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            k.CloseHandle(job)
+            return 0
+        return job
+    except (AttributeError, OSError):
+        return 0
 
 
 CLAUDE_RENEW_GAP = 300.0   # seconds between attempts to renew a Claude sign-in that could not be renewed
