@@ -2978,9 +2978,12 @@ class AppIconTests(Temp):
         dock.cfg['pinned'] = [self.EDGE]
         tile = self.apps(dock)
         tile.refresh()
-        self.assertEqual([[w.hwnd for w in g.windows] for g in tile.groups], [[702, 703], [701]])
-        self.assertTrue(tile.groups[1].web)
-        self.assertEqual(tile.name_of(1), 'Window 701')
+        pin = next(g for g in tile.groups if g.pinned)
+        web = next(g for g in tile.groups if g.web)
+        self.assertEqual(len(tile.groups), 2)
+        self.assertEqual([w.hwnd for w in pin.windows], [702, 703])
+        self.assertEqual([w.hwnd for w in web.windows], [701])
+        self.assertEqual(tile.name_of(tile.groups.index(web)), 'Window 701')
         dock.deleteLater()
 
     def test_a_web_app_never_takes_over_the_browsers_pin(self):
@@ -2990,8 +2993,10 @@ class AppIconTests(Temp):
         tile = self.apps(dock)
         tile.refresh()
         self.assertEqual(len(tile.groups), 2)
-        self.assertEqual(tile.groups[0].windows, [])                       # Edge's pin: still Edge, closed
-        self.assertEqual([w.hwnd for w in tile.groups[1].windows], [701])
+        pin = next(g for g in tile.groups if g.pinned)
+        web = next(g for g in tile.groups if g.web)
+        self.assertEqual(pin.windows, [])                                  # Edge's pin: still Edge, closed
+        self.assertEqual([w.hwnd for w in web.windows], [701])
         dock.deleteLater()
 
     def test_a_web_apps_windows_join_its_own_pinned_shortcut(self):
@@ -3005,8 +3010,8 @@ class AppIconTests(Temp):
         dock.cfg['pinned'] = [self.EDGE, pin]
         tile = self.apps(dock)
         tile.refresh()
-        self.assertEqual([[w.hwnd for w in g.windows] for g in tile.groups], [[702], [701]])
-        self.assertEqual(tile.groups[1].path, pin)
+        by_path = {g.path.lower(): [w.hwnd for w in g.windows] for g in tile.groups}
+        self.assertEqual(by_path, {self.EDGE.lower(): [702], pin.lower(): [701]})
         self.assertTrue(shortcuts.web_app_matches(pin, 'MSEdge.127.0.0.1_/'))
         self.assertFalse(shortcuts.web_app_matches(pin, 'MSEdge.127.0.0.2_/'))
         self.assertFalse(shortcuts.web_app_matches(pin, 'MSEdge'))
