@@ -3429,5 +3429,59 @@ class MediaAndAppLinksTests(Temp):
                 self.assertIsNotNone(info, 'a front window comes with its display')
 
 
+class DesktopGlassTests(unittest.TestCase):
+    """The docked bar's glass is drawn from the wallpaper as Windows places it, not a shot that can
+    go stale (a tan smear of an old wallpaper under the bar, 2026-12-01)."""
+
+    def picture(self):
+        from PySide6.QtGui import QImage
+        image = QImage(400, 200, QImage.Format_RGB32)       # left half red, right half blue
+        image.fill(QColor('red'))
+        for x in range(200, 400):
+            for y in range(200):
+                image.setPixelColor(x, y, QColor('blue'))
+        return image
+
+    def test_fill_on_each_monitor(self):
+        """Fill: each screen gets the picture over all of it, centred - the second (125%) screen too."""
+        from PySide6.QtCore import QRect
+        from dockline import suitetheme as theme
+        monitors = [QRect(0, 0, 1920, 1080), QRect(-1920, 719, 1920, 1200)]
+        ground = QColor('black')
+        for monitor in monitors:
+            band = QRect(monitor.x(), monitor.bottom() - 47, monitor.width(), 48)
+            part = theme._draw_desktop(self.picture(), '10', '0', ground, monitors, band)
+            self.assertEqual(part.size(), band.size())
+            self.assertEqual(part.pixelColor(5, 20).name(), '#ff0000')
+            self.assertEqual(part.pixelColor(band.width() - 5, 20).name(), '#0000ff')
+
+    def test_fit_leaves_the_ground(self):
+        from PySide6.QtCore import QRect
+        from dockline import suitetheme as theme
+        monitors = [QRect(0, 0, 1000, 1000)]
+        part = theme._draw_desktop(self.picture(), '6', '0', QColor('lime'), monitors, QRect(0, 950, 1000, 50))
+        self.assertEqual(part.pixelColor(500, 20).name(), '#00ff00')     # below the fitted picture
+
+    def test_kept_clear_glass_takes_the_desktop(self):
+        """Kept clear, what is under the bar comes from the desktop, not the last shot (which held an
+        old wallpaper)."""
+        from PySide6.QtCore import QRect, QPoint
+        from PySide6.QtGui import QImage
+        from dockline import suitetheme as theme
+        got = QRect(0, 900, 800, 100)
+        shot = QImage(800, 100, QImage.Format_RGB32)
+        shot.fill(QColor('white'))
+        stale = QImage(800, 100, QImage.Format_RGB32)
+        stale.fill(QColor('#c8a060'))                                    # the old tan wallpaper
+        desktop = QImage(800, 100, QImage.Format_RGB32)
+        desktop.fill(QColor('#102030'))
+        covered = QRect(100, 940, 600, 60)
+        clean = theme._clean(shot, got, got, (), covered, stale, QPoint(0, 900), True, desktop)
+        self.assertEqual(clean.pixelColor(400, 70).name(), '#102030')
+        self.assertEqual(clean.pixelColor(10, 10).name(), '#ffffff')     # outside it: the shot
+        clean = theme._clean(shot.copy(), got, got, (), covered, stale, QPoint(0, 900), True)
+        self.assertEqual(clean.pixelColor(400, 70).name(), '#c8a060')    # no desktop known: as before
+
+
 if __name__ == '__main__':
     unittest.main()
