@@ -282,6 +282,7 @@ class Group:
     windows: list[Window] = field(default_factory=list)
     pinned: bool = False
     app_id: str = ''          # set when the program's windows belong to several apps (Overwolf's): this one's
+    web: bool = False         # a browser's web app (Homework Hub in Edge): its windows share the browser's process
 
 
 def window_title(hwnd) -> str:
