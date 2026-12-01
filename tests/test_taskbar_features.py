@@ -1238,6 +1238,32 @@ class GlassWordsTests(unittest.TestCase):
         self.assertEqual(colour.rgba(), look.c(look.text).rgba())
         self.assertIsNone(words)
 
+    def test_card_words_have_no_shadow_under_them(self):
+        """The dark Glass bar's soft shadow (L.HALO) fell under every word painted on its cards too -
+        the AI Limits card's "Session", "8%" and "4h 35m" - and blurred them (the user, 2026-12-01).
+        Off the bar's own tiles, words are drawn as they are."""
+        from PySide6.QtGui import QImage, QPainter
+        from dockline import look as L
+        saved = L.HALO, L.PAINTING
+        self.addCleanup(setattr, L, 'HALO', saved[0])
+        self.addCleanup(setattr, L, 'PAINTING', saved[1])
+
+        def drawn(halo, painting) -> bytes:
+            L.HALO, L.PAINTING = halo, painting
+            image = QImage(80, 30, QImage.Format_ARGB32)
+            image.fill(QColor(246, 246, 248))
+            p = QPainter(image)
+            L.text(p, QRectF(0, 0, 80, 30), 'Session', QColor('#18181b'), 12, 600)
+            L.weather_mark(p, QRectF(50, 0, 30, 30), 'rain', QColor('#18181b'), 20)
+            p.end()
+            return bytes(image.constBits())
+
+        plain = drawn(None, None)
+        self.assertEqual(drawn(QColor(0, 0, 0, 110), None), plain)          # on a card: no shadow
+        tile = QWidget()
+        self.addCleanup(tile.deleteLater)
+        self.assertNotEqual(drawn(QColor(0, 0, 0, 110), tile), plain)       # the bar's tile keeps it
+
 
     def test_words_never_ask_the_painter_for_its_device(self):
         """painter.device() on a widget gave PySide a second wrapper of it, and letting that go broke

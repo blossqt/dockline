@@ -116,16 +116,24 @@ def on_chip(look) -> QColor:
     return QColor('#111114' if look.dark else '#fafafa')
 
 
-# Over clear glass, text and icons get a soft halo of the opposite tone, so they read over any
-# wallpaper or window behind. Set by the dock for the Glass style (None: no halo).
+# Over clear glass, the bar's text and icons get a soft halo of the opposite tone, so they read over
+# any wallpaper or window behind, until words_at knows what is behind them. Set by the dock for the
+# Glass style (None: no halo). Only ever on the bar's own tiles (PAINTING set): a card, a menu or the
+# window previews has its own ground, and the shadow under its words only blurred them (the user,
+# 2026-12-01: "the shadow on the text makes it look blurry", on the AI Limits card).
 HALO: QColor | None = None
 
 
+def _halo_color() -> QColor | None:
+    return HALO if PAINTING is not None else None
+
+
 def _halo(painter: QPainter, rect: QRectF, flags, value: str) -> None:
-    if HALO is None:
+    halo = _halo_color()
+    if halo is None:
         return
     pen = painter.pen()
-    painter.setPen(HALO)
+    painter.setPen(halo)
     painter.drawText(rect.translated(0, 1), flags, value)
     painter.setPen(pen)
 
@@ -250,7 +258,7 @@ def weather_mark(painter: QPainter, rect: QRectF, kind: str, color: QColor, pixe
         marks.lineTo(x + pixels * 0.07, top + pixels * 0.15)
         marks.lineTo(x - pixels * 0.06, foot + pixels * 0.02)
     color, words = words_at(painter, rect, color)
-    halo = HALO if words is None else words.halo
+    halo = _halo_color() if words is None else words.halo
     painter.save()
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setFont(f)
