@@ -606,8 +606,9 @@ class AppsTile(Tile):
 
     def new_window(self, index: int) -> None:
         """Middle-click or Shift+click: another window of the app, as on the taskbar."""
-        if 0 <= index < len(self.groups) and self.groups[index].path:
-            _open(self.groups[index].path)
+        group = self.groups[index] if 0 <= index < len(self.groups) else None
+        if group is not None and group.path and not (group.web and not group.path.lower().endswith('.lnk')):
+            _open(group.path)
             self.launch(self.keys[index])
 
     # -- starting an app: its icon hops in its tile and its dot breathes until a window shows
@@ -793,6 +794,14 @@ class AppsTile(Tile):
         group = self.groups[index]
         if len(group.windows) == 1:
             return group.windows[0].title
+        return self.app_name(group)
+
+    @staticmethod
+    def app_name(group: win.Group) -> str:
+        """An app's name: its shortcut's or program's, or a web app's window title when it has no
+        shortcut (its program is the browser)."""
+        if group.web and not group.path.lower().endswith('.lnk') and group.windows:
+            return group.windows[0].title or 'App'
         return os.path.splitext(os.path.basename(group.path))[0] or 'App'
 
     def tick(self):
@@ -804,22 +813,32 @@ class AppsTile(Tile):
         windows = [w for w in windows if self.dock.shows_window(w.hwnd)]      # Windows' per-display setting
         groups: dict[str, win.Group] = {}
         program_pins: dict[str, str] = {}         # a program's windows show on the shortcut pinned for it
+        web_pins: list[str] = []                  # a web app's windows show on its own pinned shortcut
         for path in (self.dock.cfg['pinned'] if self.dock.shows_pinned() else []):
             groups[path.lower()] = win.Group(path, pinned=True)
             program = shortcuts.program_of(path)
-            if program and program != path.lower() and not shortcuts.web_app(path):
+            if shortcuts.web_app(path):
+                web_pins.append(path)
+            elif program and program != path.lower():
                 program_pins.setdefault(program, path.lower())
         apps = self.app_ids_apart(windows)
         for window in windows:
             key = (window.path or f'window:{window.hwnd}').lower()
             app_id = apps.get(window.hwnd, '')
-            if app_id:                            # one of several apps in one program: a tile of its own
+            web = shortcuts.web_app_id(app_id)
+            path = window.path
+            if web:                               # a web app (Homework Hub in Edge): never the browser's tile
+                pin = next((p for p in web_pins if shortcuts.web_app_matches(p, app_id)), '')
+                path = pin or shortcuts.web_app_shortcut(app_id) or window.path
+                key = pin.lower() if pin else f'{key}|{app_id.lower()}'
+            elif app_id:                          # one of several apps in one program: a tile of its own
                 key = f'{key}|{app_id.lower()}'
             elif key not in groups:
                 key = program_pins.get(key, key)
             group = groups.get(key)
             if group is None:
-                group = groups[key] = win.Group(window.path, app_id=app_id)
+                group = groups[key] = win.Group(path, app_id=app_id)
+            group.web = group.web or web
             group.windows.append(window)
         # the order the person arranged, then pinned apps, then newly opened ones at the end
         keys = [key for key in self.order if key in groups]
@@ -856,7 +875,9 @@ class AppsTile(Tile):
     def app_ids_apart(windows: list) -> dict[int, str]:
         """The windows of one program that belong to apps of their own, as the taskbar tells them
         apart (by AppUserModelID): Overwolf's apps all run as Overwolf.exe. The app most of the
-        program's windows give stays on the program's tile; each other one gets its own."""
+        program's windows give stays on the program's tile; each other one gets its own. A browser's
+        web app (Homework Hub, opened by Edge) always gets its own, even with no browser window open,
+        so it never takes over the browser's pin."""
         try:
             ids = win.window_app_ids(windows)
         except OSError:
@@ -865,7 +886,11 @@ class AppsTile(Tile):
         for window in windows:
             by_path.setdefault(window.path.lower(), []).append(window)
         apart: dict[int, str] = {}
+        for window in windows:
+            if shortcuts.web_app_id(ids.get(window.hwnd, '')):
+                apart[window.hwnd] = ids[window.hwnd]
         for same in by_path.values():
+            same = [w for w in same if w.hwnd not in apart]
             names = [ids.get(w.hwnd, '') for w in same]
             if len(set(names)) < 2:
                 continue
@@ -899,6 +924,7 @@ class AppsTile(Tile):
         app_id, packaged = win.app_id_of(group.windows[0]) if group.windows else ('', False)
         if group.app_id:
             app_id, packaged = group.app_id, False
+        web = group.web or shortcuts.web_app_id(app_id)
         if packaged:
             pixmap = self.app_id_pixmap(app_id, pixels)
         path = group.path
@@ -911,8 +937,11 @@ class AppsTile(Tile):
             if group.app_id:
                 pixmap = listed
             if listed is None:
-                pixmap = self.windows_icon(group, at_least=48)
-        if pixmap is None and path and win.has_own_icon(path):
+                pixmap = self.windows_icon(group, at_least=0 if web else 48)
+                blank = web                          # its page may give it a better one in a moment
+        if web and pixmap is None and group.windows:
+            pixmap, blank = self.windows_icon(group), True
+        if pixmap is None and path and not web and win.has_own_icon(path):
             icon = self.provider.icon(QFileInfo(path))
             found = icon.pixmap(QSize(size, size), ratio)
             if not found.isNull() and found.width() >= size * ratio * 0.5:
@@ -931,7 +960,7 @@ class AppsTile(Tile):
             pixmap = self.windows_icon(group)
         if pixmap is None and app_id and not packaged:   # a program whose icon is on its Start shortcut
             pixmap = self.app_id_pixmap(app_id, pixels)
-        if pixmap is None and group.path:                # the shell's own, blank as it may be
+        if pixmap is None and group.path and not web:    # the shell's own, blank as it may be
             found = self.provider.icon(QFileInfo(group.path)).pixmap(QSize(size, size), ratio)
             if not found.isNull():
                 pixmap, blank = found, True
@@ -1355,7 +1384,7 @@ class AppsTile(Tile):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
-        layout.addWidget(_label(os.path.splitext(os.path.basename(group.path))[0] or 'Windows', 'title'))
+        layout.addWidget(_label(self.app_name(group) if group.path else 'Windows', 'title'))
         layout.addSpacing(8)
         for window in group.windows:
             def pick(_=False, hwnd=window.hwnd):
@@ -1380,8 +1409,11 @@ class AppsTile(Tile):
         program = shortcuts.program_of(group.path) if group.path else ''
         if not program and group.windows and group.windows[0].path.lower().endswith('.exe'):
             program = group.windows[0].path
-        if group.path:
-            name = os.path.splitext(os.path.basename(group.path))[0] or 'App'
+        loose_web = group.web and not group.path.lower().endswith('.lnk')
+        if loose_web:            # a web app with no shortcut: the browser is not it, to start or pin
+            program = ''
+        if group.path and not loose_web:
+            name = self.app_name(group)
             key = self.keys[index]
             launch = menu.addAction(name, lambda: (_open(group.path), self.launch(key)))   # the taskbar's top line
             pixmap = self.icon_for(group)
@@ -1401,7 +1433,7 @@ class AppsTile(Tile):
             label = 'Close window' if len(group.windows) == 1 else 'Close all windows'
             menu.addAction(label, lambda: [win.close(w.hwnd) for w in group.windows])
             pids = {w.pid for w in group.windows if w.pid and not w.path.lower().endswith('\\explorer.exe')}
-            if pids:
+            if pids and not group.web:           # a web app's process is the whole browser's
                 menu.addAction('End task', lambda: [win.end_process(pid) for pid in pids])
 
     def pin(self, path: str, on: bool):

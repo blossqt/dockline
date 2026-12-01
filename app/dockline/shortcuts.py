@@ -129,6 +129,67 @@ def web_app(path: str) -> bool:
     return '--app-id=' in arguments or '--app=' in arguments
 
 
+def web_app_id(app_id: str) -> bool:
+    """Whether an AppUserModelID is a Chromium browser's web app (Edge's, Chrome's): the browser
+    names its own windows MSEdge (or MSEdge.<profile>), an installed app's MSEdge._crx_<id>, and a
+    window opened with --app=<url> MSEdge.<host>_<path> (Homework Hub's is MSEdge.127.0.0.1_/)."""
+    _, dot, rest = app_id.lower().partition('.')
+    return bool(dot) and ('_crx_' in rest or '_/' in rest)
+
+
+def _web_token(arguments: str) -> str:
+    """What a web app's shortcut arguments name it by in its windows' AppUserModelIDs, lowercase."""
+    found = re.search(r'--app-id=("?)([a-z0-9]+)\1', arguments, re.I)
+    if found:
+        return '_crx_' + found.group(2).lower()
+    found = re.search(r'--app=("?)([^\s"]+)\1', arguments, re.I)
+    if found:
+        from urllib.parse import urlsplit
+        url = urlsplit(found.group(2))
+        if url.hostname:
+            return f'{url.hostname}_{url.path or "/"}'.lower()
+    return ''
+
+
+def web_app_matches(path: str, app_id: str) -> bool:
+    """Whether a web app's window (by its AppUserModelID) belongs on this shortcut, the app's own."""
+    if not path.lower().endswith('.lnk') or not web_app_id(app_id):
+        return False
+    token = _web_token(read(path).arguments)
+    if not token:
+        return False
+    rest = app_id.lower().partition('.')[2]
+    return token in rest if token.startswith('_crx_') else rest == token or rest.startswith(token + '.')
+
+
+_START_FOLDERS = ('APPDATA', 'PROGRAMDATA')
+_web_shortcuts: dict = {'at': -1e9, 'found': []}
+
+
+def web_app_shortcut(app_id: str) -> str:
+    """The Start menu's (or the desktop's) shortcut that starts this web app, '' if none: an
+    installed app has one; a window a program opened with --app=<url> usually does not.
+    The folders are looked through again at most once a minute."""
+    import time
+    if not web_app_id(app_id):
+        return ''
+    now = time.monotonic()
+    if now - _web_shortcuts['at'] > 60:
+        found = []
+        folders = [os.path.join(os.environ.get(root, ''), 'Microsoft', 'Windows', 'Start Menu', 'Programs')
+                   for root in _START_FOLDERS] + [os.path.join(os.path.expanduser('~'), 'Desktop')]
+        for folder in folders:
+            if not os.path.isdir(folder):
+                continue
+            for here, _dirs, files in os.walk(folder):
+                found += [os.path.join(here, f) for f in files if f.lower().endswith('.lnk')]
+        _web_shortcuts.update(at=now, found=[f for f in found if web_app(f)])
+    for path in _web_shortcuts['found']:
+        if web_app_matches(path, app_id):
+            return path
+    return ''
+
+
 def keep(path: str) -> str:
     """A shortcut to pin, copied into Dockline's own folder so the pin outlives the original (a
     desktop shortcut deleted, a pin taken off the Windows taskbar); other paths are pinned as they are."""

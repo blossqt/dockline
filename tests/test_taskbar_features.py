@@ -2952,6 +2952,86 @@ class AppIconTests(Temp):
         self.assertEqual(len(tile.groups), 3)
         dock.deleteLater()
 
+    EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+
+    def edge_windows(self, ids):
+        windows = [win.Window(hwnd, f'Window {hwnd}', 40, self.EDGE) for hwnd in ids]
+        self.patched(window_app_ids=lambda found: {w.hwnd: ids[w.hwnd] for w in found},
+                     app_windows=lambda pid: windows,
+                     taskbar_settings=lambda: (True, 0))       # pins show on every dock, whatever this PC's setting
+        real = shortcuts.web_app_shortcut
+        shortcuts.web_app_shortcut = lambda app_id: ''        # nothing from this PC's Start menu
+        self.addCleanup(setattr, shortcuts, 'web_app_shortcut', real)
+
+    def test_web_app_ids(self):
+        self.assertTrue(shortcuts.web_app_id('MSEdge.127.0.0.1_/'))       # Edge --app=<url> (Homework Hub)
+        self.assertTrue(shortcuts.web_app_id('MSEdge._crx_abcdefgh'))     # an installed web app
+        self.assertTrue(shortcuts.web_app_id('Chrome._crx_abcdefgh.UserData.Profile1'))
+        self.assertFalse(shortcuts.web_app_id('MSEdge'))                  # the browser itself
+        self.assertFalse(shortcuts.web_app_id('MSEdge.Profile1'))
+        self.assertFalse(shortcuts.web_app_id('overwolf.tracker'))
+        self.assertFalse(shortcuts.web_app_id(''))
+
+    def test_a_web_app_keeps_its_own_tile_beside_the_browser(self):
+        self.edge_windows({701: 'MSEdge.127.0.0.1_/', 702: 'MSEdge', 703: 'MSEdge'})
+        dock = self.make()
+        dock.cfg['pinned'] = [self.EDGE]
+        tile = self.apps(dock)
+        tile.refresh()
+        pin = next(g for g in tile.groups if g.pinned)
+        web = next(g for g in tile.groups if g.web)
+        self.assertEqual(len(tile.groups), 2)
+        self.assertEqual([w.hwnd for w in pin.windows], [702, 703])
+        self.assertEqual([w.hwnd for w in web.windows], [701])
+        self.assertEqual(tile.name_of(tile.groups.index(web)), 'Window 701')
+        dock.deleteLater()
+
+    def test_a_web_app_never_takes_over_the_browsers_pin(self):
+        self.edge_windows({701: 'MSEdge.127.0.0.1_/'})                    # Edge itself closed
+        dock = self.make()
+        dock.cfg['pinned'] = [self.EDGE]
+        tile = self.apps(dock)
+        tile.refresh()
+        self.assertEqual(len(tile.groups), 2)
+        pin = next(g for g in tile.groups if g.pinned)
+        web = next(g for g in tile.groups if g.web)
+        self.assertEqual(pin.windows, [])                                  # Edge's pin: still Edge, closed
+        self.assertEqual([w.hwnd for w in web.windows], [701])
+        dock.deleteLater()
+
+    def test_a_web_apps_windows_join_its_own_pinned_shortcut(self):
+        pin = str(self.folder / 'Homework Hub.lnk')
+        real = shortcuts.read
+        shortcuts.read = lambda path: (shortcuts.Shortcut(path, self.EDGE, '--app=http://127.0.0.1:5000/')
+                                       if path == pin else real(path))
+        self.addCleanup(setattr, shortcuts, 'read', real)
+        self.edge_windows({701: 'MSEdge.127.0.0.1_/', 702: 'MSEdge'})
+        dock = self.make()
+        dock.cfg['pinned'] = [self.EDGE, pin]
+        tile = self.apps(dock)
+        tile.refresh()
+        by_path = {g.path.lower(): [w.hwnd for w in g.windows] for g in tile.groups}
+        self.assertEqual(by_path, {self.EDGE.lower(): [702], pin.lower(): [701]})
+        self.assertTrue(shortcuts.web_app_matches(pin, 'MSEdge.127.0.0.1_/'))
+        self.assertFalse(shortcuts.web_app_matches(pin, 'MSEdge.127.0.0.2_/'))
+        self.assertFalse(shortcuts.web_app_matches(pin, 'MSEdge'))
+        dock.deleteLater()
+
+    def test_a_web_app_shows_its_windows_icon_not_the_browsers(self):
+        import ctypes
+        from PySide6.QtGui import QImage
+        handle = ctypes.windll.user32.LoadIconW(None, ctypes.c_void_p(32516))     # IDI_INFORMATION
+        self.patched(app_id_of=lambda window: ('MSEdge.127.0.0.1_/', False), app_id_image=lambda app_id, size: None,
+                     window_icon=lambda hwnd: handle)
+        dock = self.make()
+        tile = self.apps(dock)
+        explorer = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'explorer.exe')   # stands in for Edge
+        group = win.Group(explorer, [win.Window(701, 'Homework Hub', 9, explorer)], app_id='MSEdge.127.0.0.1_/',
+                          web=True)
+        pixmap = tile.icon_for(group)
+        self.assertEqual(pixmap.toImage(), QImage.fromHICON(handle))      # small as it may be: the app's own
+        dock.deleteLater()
+
     def test_an_app_inside_another_program_shows_its_windows_large_icon(self):
         explorer = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'explorer.exe')
         handle = win.file_icon(explorer, 0, 64)
