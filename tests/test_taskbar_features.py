@@ -3194,20 +3194,51 @@ class MediaAndAppLinksTests(Temp):
         from dockline import win
         self.assertEqual(win.AI_APPS['gemini'][1], 'Antigravity')
 
-    def test_the_antigravity_cli_is_not_run_again_on_every_look(self):
+    def test_the_antigravity_cli_runs_rarely_hidden_and_without_its_updater(self):
+        """agy's background updater opened Windows Terminal for a moment, taking the focus from a game
+        once an hour (2026-12-01)."""
         from dockline import ai
         runs = []
-        old_which, old_run = ai.shutil.which, ai.subprocess.run
+
+        class Done:
+            returncode, _handle = 1, 0
+
+            def __init__(self, args, **kwargs):
+                runs.append(kwargs)
+
+            def communicate(self, timeout=None):
+                return b'', b''
+
+        old = ai.shutil.which, ai.subprocess.Popen, ai._full_screen_anywhere
         ai.shutil.which = lambda name: 'agy.exe'
-        ai.subprocess.run = lambda *a, **k: runs.append(k.get('creationflags')) or type('R', (), {'returncode': 1})()
+        ai.subprocess.Popen = Done
         ai._agy_renewal['at'] = -1e9
         try:
+            ai._full_screen_anywhere = lambda: True
+            ai._refresh_antigravity_cli_token()
+            self.assertEqual(runs, [], 'never over a game')
+            ai._full_screen_anywhere = lambda: False
             ai._refresh_antigravity_cli_token()
             ai._refresh_antigravity_cli_token()
         finally:
-            ai.shutil.which, ai.subprocess.run = old_which, old_run
+            ai.shutil.which, ai.subprocess.Popen, ai._full_screen_anywhere = old
             ai._agy_renewal['at'] = -1e9
-        self.assertEqual(runs, [ai.CREATE_NO_WINDOW], 'once, without a window')
+        self.assertEqual(len(runs), 1, 'once, not on every look')
+        self.assertEqual(runs[0]['creationflags'], ai.CREATE_NO_WINDOW)
+        self.assertEqual(runs[0]['env']['AGY_CLI_DISABLE_AUTO_UPDATE'], '1')
+        job = ai._closing_job()
+        self.assertTrue(job)
+        import ctypes
+        ctypes.windll.kernel32.CloseHandle(job)
+
+
+    def test_each_display_is_asked_for_its_own_front_window(self):
+        from dockline import win
+        for device in [None, *win.monitors()]:
+            hwnd, info = win.front_on_display(os.getpid(), device)
+            self.assertIsInstance(win.full_screen_in_front(os.getpid(), device), bool)
+            if hwnd:
+                self.assertIsNotNone(info, 'a front window comes with its display')
 
 
 if __name__ == '__main__':

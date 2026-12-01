@@ -891,23 +891,68 @@ user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MonitorInfo)
 DESKTOP_CLASSES = {'Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd'}
 
 
-def full_screen_in_front(own_pid: int, device: str | None = None) -> bool:
-    """A window covering a whole screen is in front - the main one, or the display named - a game or
-    a video, not the desktop, Start or one of the dock's own windows."""
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return False
-    cls = _class_name(hwnd)
-    if cls in DESKTOP_CLASSES or cls in START_CLASSES or window_pid(hwnd) == own_pid:
-        return False
+def _on_display(hwnd, device: str | None):
+    """The display's info if the window is on it (the main one for None), else None."""
     info = _MonitorInfo()
     info.cbSize = ctypes.sizeof(info)
     monitor = user32.MonitorFromWindow(hwnd, 2)              # MONITOR_DEFAULTTONEAREST
     if not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-        return False
+        return None
     if device is None and not info.dwFlags & 1:
-        return False                                         # not on the main screen, where the dock is
+        return None
     if device is not None and monitor_name(hwnd) != device:
+        return None
+    return info
+
+
+WS_EX_TRANSPARENT = 0x20
+OVERLAY_CLASSES = {'#32768', 'tooltips_class32'}             # menus and tips over a game
+
+
+def front_on_display(own_pid: int, device: str | None):
+    """The window in front on a display, by Windows' z-order: the foreground one when it is there,
+    else the topmost app window there (the game left full screen on one display while the pointer
+    works on another, the user 2026-12-01). Overlays that let clicks through (a game overlay, a
+    frame counter), tool windows, owned pop-ups and minimised or hidden windows don't count; the
+    desktop, Start and the dock's own windows are not full screen. (hwnd, info), or (0, None)."""
+    hwnd = user32.GetForegroundWindow()
+    if hwnd:
+        info = _on_display(hwnd, device)
+        if info is not None:
+            return hwnd, info
+    found = [0, None]
+
+    def each(candidate, _):
+        if not user32.IsWindowVisible(candidate) or user32.IsIconic(candidate):
+            return True
+        ex = user32.GetWindowLongPtrW(candidate, GWL_EXSTYLE)
+        if ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) or user32.GetWindow(candidate, GW_OWNER):
+            return True
+        if _class_name(candidate) in OVERLAY_CLASSES or window_pid(candidate) == own_pid:
+            return True
+        cloaked = wintypes.DWORD()
+        dwmapi.DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
+        if cloaked.value:
+            return True
+        info = _on_display(candidate, device)
+        if info is None:
+            return True
+        found[0], found[1] = candidate, info
+        return False
+
+    user32.EnumWindows(WNDENUMPROC(each), 0)
+    return found[0], found[1]
+
+
+def full_screen_in_front(own_pid: int, device: str | None = None) -> bool:
+    """A window covering a whole screen is in front on the main display, or the display named - a
+    game or a video, not the desktop, Start or one of the dock's own windows - even while another
+    display has the focus."""
+    hwnd, info = front_on_display(own_pid, device)
+    if not hwnd or info is None:
+        return False
+    cls = _class_name(hwnd)
+    if cls in DESKTOP_CLASSES or cls in START_CLASSES or window_pid(hwnd) == own_pid:
         return False
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
