@@ -534,7 +534,8 @@ class Previews(QWidget):
             self.close_window(window.hwnd)
         elif event.button() == Qt.LeftButton:
             self.close_now()
-            win.activate(window.hwnd)
+            from .veil import bring_up
+            bring_up(self.strip.dock, window.hwnd)
             QTimer.singleShot(150, self.strip.refresh)
         elif event.button() == Qt.RightButton:
             self.window_menu(window.hwnd, event.globalPosition().toPoint())

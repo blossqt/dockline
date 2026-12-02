@@ -1304,6 +1304,94 @@ class TrayButtonTests(unittest.TestCase):
         self.assertIsNone(uia._choose([(None, n, 'SystemTray.NormalButton') for n in listed]))
 
 
+class UacRequestTests(unittest.TestCase):
+    """A UAC prompt Windows parks on the taskbar ('Zen Installer is requesting your permission') did
+    not come up from Dockline (2026-12-02). Dockline tries the usual way, then presses Explorer's own
+    task button for it, with the hidden taskbar brought up see-through meanwhile."""
+
+    def test_task_button_found_by_window_title(self):
+        from dockline import uia
+        title = 'Zen Installer is requesting your permission'
+        buttons = [(None, n, 'Taskbar.TaskListButtonAutomationPeer') for n in
+                   ('Zen Browser', 'Zen Installer is requesting', 'File Explorer - 2 running windows')]
+        self.assertIsNone(uia.task_button(buttons, title))
+        for name in (title, title + ' - 1 running window', '  Zen Installer is  requesting your permission'):
+            found = uia.task_button(buttons + [(None, name, 'Taskbar.TaskListButtonAutomationPeer')], title)
+            self.assertEqual(found[1], name)
+        self.assertIsNone(uia.task_button(buttons, ''))
+        grouped = buttons + [(None, 'Consent UI for administrative applications - 1 running window',
+                              'Taskbar.TaskListButtonAutomationPeer')]          # Explorer groups by app
+        self.assertEqual(uia.task_button(grouped, title, 'Consent UI for administrative applications')[1],
+                         grouped[-1][1])
+
+    def _bring_up(self, uac: bool, secure: bool = False, gone: bool = False):
+        from unittest import mock
+        from dockline import veil
+        with mock.patch.object(win, 'activate') as activate, \
+                mock.patch.object(win, 'is_uac_request', return_value=uac), \
+                mock.patch.object(win, 'window_title', return_value='Zen Installer is requesting your permission'), \
+                mock.patch.object(win, 'program_name', return_value='Consent UI'), \
+                mock.patch.object(win, 'secure_desktop_up', return_value=secure), \
+                mock.patch.object(win.user32, 'IsWindow', return_value=not gone), \
+                mock.patch.object(veil.QTimer, 'singleShot', side_effect=lambda ms, fn: fn()), \
+                mock.patch.object(veil, 'TaskPress') as press:
+            veil.bring_up('dock', 1234)
+            activate.assert_called_once_with(1234)
+            return press
+
+    def test_explorer_button_pressed_when_usual_way_fails(self):
+        press = self._bring_up(True)
+        press.assert_called_once_with('dock', ('Zen Installer is requesting your permission', 'Consent UI'))
+        press.return_value.start.assert_called_once_with()
+
+    def test_no_press_when_prompt_came_up_or_for_other_windows(self):
+        self._bring_up(True, secure=True).assert_not_called()
+        self._bring_up(True, gone=True).assert_not_called()
+        self._bring_up(False).assert_not_called()
+
+    def test_task_press_shows_hidden_taskbar_only_meanwhile(self):
+        """With the taskbar hidden it comes up see-through for the press and goes back after."""
+        from unittest import mock
+        from PySide6.QtCore import QObject
+        from dockline import veil
+        QApplication.instance() or QApplication([])
+        dock = QObject()
+        dock.taskbar = mock.Mock()
+        dock.cfg = {'hide_taskbar': True}
+        calls = []
+        with mock.patch.object(win, 'taskbar_visible', return_value=False), \
+                mock.patch.object(veil, 'clear_taskbars', side_effect=lambda on: calls.append(('clear', on))), \
+                mock.patch.object(win, 'show_taskbars', side_effect=lambda on: calls.append(('show', on))), \
+                mock.patch.object(veil, 'bring_up_taskbar', side_effect=lambda: calls.append('up')), \
+                mock.patch.object(win, 'secure_desktop_up', return_value=False), \
+                mock.patch.object(veil.uia, 'press_task_button', side_effect=[False, True]) as press, \
+                mock.patch.object(veil.QTimer, 'singleShot', side_effect=lambda ms, fn: fn()):
+            task = veil.TaskPress(dock, ('Zen Installer is requesting your permission', 'Consent UI'))
+            task.start()
+            self.assertEqual(calls, [('clear', True), ('show', True), 'up'])
+            task.step()
+            self.assertEqual(len(calls), 3)              # not found yet: the taskbar stays up
+            task.step()
+            press.assert_called_with('Zen Installer is requesting your permission', 'Consent UI')
+            self.assertEqual(calls[3:], [('show', False), ('clear', False)])
+            task.step()                                  # done: nothing more
+            self.assertEqual(press.call_count, 2)
+
+    def test_only_consent_windows_are_uac_requests(self):
+        from unittest import mock
+        with mock.patch.object(win, 'process_path', return_value=r'C:\Windows\System32\consent.exe'):
+            self.assertTrue(win.is_uac_request(1))
+        with mock.patch.object(win, 'process_path', return_value=r'C:\Program Files\Zen\zen.exe'):
+            self.assertFalse(win.is_uac_request(1))
+        with mock.patch.object(win, 'process_path', return_value=''), \
+                mock.patch.object(win, 'process_exe', return_value='consent.exe'):
+            self.assertTrue(win.is_uac_request(1))          # its path refused: the process list's name
+        with mock.patch.object(win, 'process_path', return_value=''), \
+                mock.patch.object(win, 'process_exe', return_value=''):
+            self.assertFalse(win.is_uac_request(1))
+        self.assertEqual(win.process_exe(os.getpid()).lower(), os.path.basename(sys.executable).lower())
+
+
 class TrayOpeningTests(unittest.TestCase):
     def test_taskbar_brought_up_without_keys(self):
         """Keys an ordinary program sends are dropped while an administrator's window (Task Manager)

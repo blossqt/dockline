@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor, QFontMetricsF, QIcon, QImage, QPainter, QPen, 
 from PySide6.QtWidgets import (QButtonGroup, QFileIconProvider, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
                                QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
-from . import ai, audio, badges, motion, shortcuts, sysinfo, weather, win
+from . import ai, audio, badges, motion, shortcuts, sysinfo, veil, weather, win
 from . import look as L
 from . import suitetheme as _theme
 from .card import Card
@@ -1474,10 +1474,11 @@ class AppsTile(Tile):
             self.launch(key)
         elif len(group.windows) == 1:
             window = group.windows[0]
-            if self.front_at_press == window.hwnd and not win.is_minimised(window.hwnd):
+            if (self.front_at_press == window.hwnd and not win.is_minimised(window.hwnd)
+                    and not win.is_uac_request(window.hwnd)):
                 win.minimise(window.hwnd)
             else:
-                win.activate(window.hwnd)
+                veil.bring_up(self.dock, window.hwnd)
         QTimer.singleShot(150, self.refresh)
 
     def list_windows(self, group: win.Group, index: int):
@@ -1491,7 +1492,7 @@ class AppsTile(Tile):
             def pick(_=False, hwnd=window.hwnd):
                 if self.card:
                     self.card.close()
-                win.activate(hwnd)
+                veil.bring_up(self.dock, hwnd)
             row = _button(window.title, pick, 'row')
             row.setToolTip(window.title)
             layout.addWidget(row)
