@@ -11,6 +11,7 @@ state too, so a crash cannot leave an invisible taskbar behind.
 from __future__ import annotations
 
 import ctypes
+import os
 import time
 
 from ctypes import wintypes
@@ -244,7 +245,9 @@ def bring_up(dock, hwnd: int) -> None:
     win.activate(hwnd)
     if not win.is_uac_request(hwnd):
         return
-    names = (win.window_title(hwnd), win.program_name(win.process_path(win.window_pid(hwnd))))
+    path = win.process_path(win.window_pid(hwnd)) or os.path.join(
+        os.environ.get('SystemRoot', r'C:\Windows'), 'System32', win.UAC_PROGRAM)    # SYSTEM's path is refused
+    names = (win.window_title(hwnd), win.program_name(path))
 
     def check():
         if win.secure_desktop_up() or not win.user32.IsWindow(hwnd):
