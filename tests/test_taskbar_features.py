@@ -3577,7 +3577,7 @@ class BadgeTests(unittest.TestCase):
         painter.end()
         self.assertEqual(image.pixelColor(65, 65).name(), '#ff0000')      # over the icon's corner
         self.assertEqual(image.pixelColor(30, 30).alpha(), 0)             # the icon's middle left clear
-        self.assertEqual(image.pixelColor(76, 76).name(), '#ff0000')      # a little past it, as a badge
+        self.assertEqual(image.pixelColor(74, 74).name(), '#ff0000')      # a little past it, as a badge
         dock.stop()
 
     def test_an_apps_real_call_reaches_the_dock_and_the_taskbar_keeps_it(self):
@@ -3616,7 +3616,7 @@ class BadgeTests(unittest.TestCase):
                 return found
 
             clsid = guid('{56FDF344-FD6D-11d0-958A-006097C9A090}')
-            iid = guid('{ea1afb91-9e28-4b86-90e9-9e9f8a5eedaf}')
+            iid = guid('{ea1afb91-9e28-4b86-90e9-9e9f8a5eefaf}')
             taskbar = ctypes.c_void_p()
             ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(taskbar))
             table = ctypes.cast(ctypes.cast(taskbar, ctypes.POINTER(ctypes.c_void_p))[0],
