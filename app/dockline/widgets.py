@@ -1396,7 +1396,8 @@ class AppsTile(Tile):
             self.launch(key)
         elif len(group.windows) == 1:
             window = group.windows[0]
-            if self.front_at_press == window.hwnd and not win.is_minimised(window.hwnd):
+            if (self.front_at_press == window.hwnd and not win.is_minimised(window.hwnd)
+                    and not win.is_uac_request(window.hwnd)):
                 win.minimise(window.hwnd)
             else:
                 win.activate(window.hwnd)

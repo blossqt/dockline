@@ -1304,6 +1304,60 @@ class TrayButtonTests(unittest.TestCase):
         self.assertIsNone(uia._choose([(None, n, 'SystemTray.NormalButton') for n in listed]))
 
 
+class UacRequestTests(unittest.TestCase):
+    """A UAC prompt Windows parks on the taskbar ('Zen Installer is requesting your permission') did
+    not come up from Dockline (2026-12-02). Dockline tries the usual way, then presses Explorer's own
+    task button for it."""
+
+    def test_task_button_found_by_window_title(self):
+        from dockline import uia
+        title = 'Zen Installer is requesting your permission'
+        buttons = [(None, n, 'Taskbar.TaskListButtonAutomationPeer') for n in
+                   ('Zen Browser', 'Zen Installer is requesting', 'File Explorer - 2 running windows')]
+        self.assertIsNone(uia.task_button(buttons, title))
+        for name in (title, title + ' - 1 running window', '  Zen Installer is  requesting your permission'):
+            found = uia.task_button(buttons + [(None, name, 'Taskbar.TaskListButtonAutomationPeer')], title)
+            self.assertEqual(found[1], name)
+        self.assertIsNone(uia.task_button(buttons, ''))
+
+    def _bring_up(self, secure_after: float | None, gone: bool = False):
+        import threading
+        from unittest import mock
+        from dockline import uia
+        started = __import__('time').monotonic()
+        pressed = threading.Event()
+        with mock.patch.object(win, '_activate') as activate, \
+                mock.patch.object(win, 'window_title', return_value='Zen Installer is requesting your permission'), \
+                mock.patch.object(win, 'secure_desktop_up', side_effect=lambda: secure_after is not None
+                                  and __import__('time').monotonic() - started >= secure_after), \
+                mock.patch.object(win.user32, 'IsWindow', return_value=not gone), \
+                mock.patch.object(uia, 'press_task_button', side_effect=lambda t: pressed.set()) as press, \
+                mock.patch.object(win, 'is_uac_request', return_value=True):
+            win.activate(1234)
+            for thread in threading.enumerate():
+                if thread.name == 'uac-request':
+                    thread.join(3)
+            activate.assert_called_once_with(1234)
+            return press
+
+    def test_explorer_button_pressed_when_usual_way_fails(self):
+        press = self._bring_up(None)
+        press.assert_called_once_with('Zen Installer is requesting your permission')
+
+    def test_no_press_when_prompt_came_up(self):
+        self._bring_up(0.1).assert_not_called()
+        self._bring_up(None, gone=True).assert_not_called()
+
+    def test_only_consent_windows_are_uac_requests(self):
+        from unittest import mock
+        with mock.patch.object(win, 'process_path', return_value=r'C:\Windows\System32\consent.exe'):
+            self.assertTrue(win.is_uac_request(1))
+        with mock.patch.object(win, 'process_path', return_value=r'C:\Program Files\Zen\zen.exe'):
+            self.assertFalse(win.is_uac_request(1))
+        with mock.patch.object(win, 'process_path', return_value=''):
+            self.assertFalse(win.is_uac_request(1))
+
+
 class TrayOpeningTests(unittest.TestCase):
     def test_taskbar_brought_up_without_keys(self):
         """Keys an ordinary program sends are dropped while an administrator's window (Task Manager)
