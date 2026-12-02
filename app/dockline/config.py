@@ -22,6 +22,7 @@ DEFAULTS = {
     'autohide': True,           # tucked away until the pointer reaches the screen's edge
     'alerts': True,             # a hidden dock comes out briefly for attention, timers and notifications
     'alert_notices': True,      # ...and Windows notifications among them
+    'app_badges': True,         # the badges apps lay over their taskbar buttons (Discord's unread count)
     'startup': False,
     'widgets': DEFAULT_WIDGETS,
     'pinned': [],

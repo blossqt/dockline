@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QWidget
 from . import look as L
 from . import motion
 from . import suitetheme as theme
-from . import uia, win
+from . import badges, uia, win
 from .taskbar import Taskbar
 from .ai import AIUsage
 from .weather import Weather
@@ -345,6 +345,8 @@ class Dock(QWidget):
             self.keeper.start()
             self.start_guard()
             self.notices.start()
+            if not self.testing:
+                badges.hub().start()                 # the badges apps lay over their taskbar buttons
         win.user32.RegisterShellHookWindow(hwnd)     # the taskbar's notices: windows coming, going, flashing
         self.target_screen.geometryChanged.connect(self.screen_changed)
         self._screen_connected = True
@@ -372,6 +374,8 @@ class Dock(QWidget):
             self.appbar.remove()
         if not self.testing:
             win.user32.DeregisterShellHookWindow(int(self.winId()))
+        if self.main and not self.testing:
+            badges.hub().stop()
         if self.main and (self.cfg['hide_taskbar'] or self.cfg['taskbar_saved'] is not None):
             self.taskbar.restore()
 

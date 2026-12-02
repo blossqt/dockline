@@ -171,6 +171,8 @@ class SettingsWindow(QWidget):
                     'A hidden dock appears briefly when an app requests attention or a timer ends.')
         self.switch(box, 'Show the dock for notifications', 'alert_notices', 'alerts',
                     'Applies to apps with notification banners on in Windows Settings.')
+        self.switch(box, 'Show app badges', 'app_badges', 'clock',
+                    'Unread counts and status icons apps put on their taskbar button, such as Discord\'s.')
         box.addWidget(note('On more than one display, Dockline follows the Windows taskbar settings '
                            '"Show my taskbar on all displays" and "Show my taskbar apps on".'))
         layout.addWidget(box_frame)

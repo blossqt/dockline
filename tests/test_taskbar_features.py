@@ -3511,5 +3511,161 @@ class DesktopGlassTests(unittest.TestCase):
         self.assertEqual(clean.pixelColor(400, 70).name(), '#c8a060')    # no desktop known: as before
 
 
+class BadgeTests(unittest.TestCase):
+    """App badges (ITaskbarList3::SetOverlayIcon), as Discord lays its unread count over its button."""
+
+    NOTEPAD = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'notepad.exe')
+
+    def window(self) -> int:
+        """A real top-level window (a Qt one is no real window off screen)."""
+        from dockline import badges
+        hwnd = int(badges.user32.CreateWindowExW(0x80, 'STATIC', 'Dockline badge test', 0x80000000,
+                                                 0, 0, 10, 10, None, None, None, None) or 0)
+        self.assertTrue(hwnd)
+        return hwnd
+
+    def gone(self, hwnd: int) -> None:
+        from dockline import badges
+        badges.user32.DestroyWindow(hwnd)
+
+    def icon(self, size=16):
+        handle = win.file_icon(self.NOTEPAD, 0, size)
+        if not handle:
+            raise unittest.SkipTest('no icon to use as a badge')
+        return handle
+
+    def test_badge_kept_then_taken_off(self):
+        from dockline import badges
+        hub = badges.Badges()
+        hwnd = self.window()
+        seen = []
+        hub.changed.connect(lambda: seen.append(1))
+        icon = self.icon()
+        try:
+            hub.set_badge(hwnd, icon)
+        finally:
+            win.destroy_icon(icon)                       # copied: the app may free its icon at once
+        found = hub.badge([12345, hwnd])
+        self.assertIsNotNone(found)
+        self.assertFalse(found.isNull())
+        hub.set_badge(hwnd, 0)
+        self.assertIsNone(hub.badge([hwnd]))
+        self.assertEqual(len(seen), 2)
+        hub.set_badge(hwnd, 0)                           # nothing to take off: no repaint
+        self.assertEqual(len(seen), 2)
+        self.gone(hwnd)
+
+    def test_closed_windows_lose_their_badges(self):
+        from dockline import badges
+        hub = badges.Badges()
+        hwnd = self.window()
+        icon = self.icon()
+        hub.set_badge(hwnd, icon)
+        win.destroy_icon(icon)
+        self.assertIsNotNone(hub.badge([hwnd]))
+        self.gone(hwnd)
+        hub.prune()
+        self.assertEqual(hub.badges, {})
+
+    def test_badge_sits_over_the_icons_lower_right(self):
+        from PySide6.QtGui import QImage, QPainter, QPixmap
+        from dockline.dock import Dock
+        cfg = Config(None)
+        cfg['widgets'] = ['apps']
+        real = win.app_windows
+        win.app_windows = lambda pid: []
+        try:
+            dock = Dock(cfg, testing=True)
+        finally:
+            win.app_windows = real
+        strip = next(t for t in dock.tiles if t.ID == 'apps')
+        red = QPixmap(16, 16)
+        red.fill(QColor('#ff0000'))
+        image = QImage(100, 100, QImage.Format_ARGB32_Premultiplied)
+        image.fill(0)
+        painter = QPainter(image)
+        strip.paint_badge(painter, red, QRectF(20, 20, 50, 50))
+        painter.end()
+        self.assertEqual(image.pixelColor(65, 65).name(), '#ff0000')      # over the icon's corner
+        self.assertEqual(image.pixelColor(30, 30).alpha(), 0)             # the icon's middle left clear
+        self.assertEqual(image.pixelColor(74, 74).name(), '#ff0000')      # a little past it, as a badge
+        dock.stop()
+
+    def test_an_apps_real_call_reaches_the_dock_and_the_taskbar_keeps_it(self):
+        """Through Windows itself: ITaskbarList3::SetOverlayIcon on a window comes to the dock's hidden
+        window, which keeps the badge and hands the call on; stopping gives the property back."""
+        import ctypes
+        from ctypes import wintypes
+        from dockline import badges
+        tray = badges._tray()
+        if not tray:
+            self.skipTest('no Windows taskbar')
+        user32 = badges.user32
+        before = int(user32.GetPropW(tray, badges.PROP) or 0)
+        hub = badges.Badges()
+        hub.start()
+        try:
+            self.assertTrue(hub.hooked)
+            self.assertEqual(int(user32.GetPropW(tray, badges.PROP) or 0), hub.own())
+            self.assertTrue(hub.taskbar and hub.taskbar != hub.own())
+            hwnd = self.window()
+
+            ole32 = ctypes.OleDLL('ole32')
+            ole32.CoInitialize(None)
+
+            class GUID(ctypes.Structure):
+                _fields_ = [('a', ctypes.c_uint32), ('b', ctypes.c_uint16), ('c', ctypes.c_uint16),
+                            ('d', ctypes.c_ubyte * 8)]
+
+            def guid(text):
+                found = GUID()
+                ole32.CLSIDFromString(ctypes.c_wchar_p(text), ctypes.byref(found))
+                return found
+
+            clsid = guid('{56FDF344-FD6D-11d0-958A-006097C9A090}')
+            iid = guid('{ea1afb91-9e28-4b86-90e9-9e9f8a5eefaf}')
+            taskbar = ctypes.c_void_p()
+            ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(taskbar))
+            table = ctypes.cast(ctypes.cast(taskbar, ctypes.POINTER(ctypes.c_void_p))[0],
+                                ctypes.POINTER(ctypes.c_void_p))
+
+            def call(index, *types):
+                return ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *types)(table[index])
+
+            call(3)(taskbar)                                                      # HrInit
+            overlay = call(18, wintypes.HWND, wintypes.HANDLE, wintypes.LPCWSTR)  # SetOverlayIcon
+            icon = self.icon()
+            try:
+                overlay(taskbar, hwnd, icon, '3 unread messages')
+            finally:
+                win.destroy_icon(icon)
+            APP.processEvents()
+            self.assertIsNotNone(hub.badge([hwnd]), 'the badge never reached the dock')
+            overlay(taskbar, hwnd, None, None)
+            APP.processEvents()
+            self.assertIsNone(hub.badge([hwnd]))
+            call(2)(taskbar)                                                      # Release
+            self.gone(hwnd)
+        finally:
+            hub.close()
+        self.assertEqual(int(user32.GetPropW(tray, badges.PROP) or 0), before or badges.taskbars_own(tray))
+
+    def test_watcher_gives_the_property_back_after_a_crash(self):
+        from dockline import badges
+        tray = badges._tray()
+        if not tray:
+            self.skipTest('no Windows taskbar')
+        user32 = badges.user32
+        before = int(user32.GetPropW(tray, badges.PROP) or 0)
+        gone = self.window()
+        try:
+            user32.SetPropW(tray, badges.PROP, gone)
+            self.gone(gone)                                                        # the dock crashed
+            badges.give_back()
+            self.assertEqual(int(user32.GetPropW(tray, badges.PROP) or 0), badges.taskbars_own(tray))
+        finally:
+            user32.SetPropW(tray, badges.PROP, before or badges.taskbars_own(tray))
+
+
 if __name__ == '__main__':
     unittest.main()
