@@ -3647,7 +3647,7 @@ class BadgeTests(unittest.TestCase):
             call(2)(taskbar)                                                      # Release
             self.gone(hwnd)
         finally:
-            hub.stop()
+            hub.close()
         self.assertEqual(int(user32.GetPropW(tray, badges.PROP) or 0), before or badges.taskbars_own(tray))
 
     def test_watcher_gives_the_property_back_after_a_crash(self):

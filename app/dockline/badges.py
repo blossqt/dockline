@@ -99,40 +99,45 @@ WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, cty
     if user32 is not None else None
 
 
-class _Window:
+_windows: dict[int, 'Badges'] = {}     # each hidden window's keeper, for the one window procedure
+_class = ''
+
+
+def _proc(hwnd, message, wparam, lparam):
+    hub = _windows.get(int(hwnd or 0))
+    try:
+        if hub is not None and FIRST <= message <= LAST:
+            return hub.taskbar_message(message, int(wparam or 0), int(lparam or 0))
+        if hub is not None and message == TASKBAR_CREATED:   # Explorer started again: name ours once it has
+            QTimer.singleShot(2000, hub.hook)
+    except Exception as error:                               # never into Windows' hands
+        print(f'badges: {error}', file=sys.stderr)
+    return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+
+# made once and kept for good: Windows calls it for as long as any such window lives
+_PROC = WNDPROC(_proc) if WNDPROC is not None else None
+
+
+def _make_window(hub: 'Badges') -> int:
     """The hidden window the apps' taskbar messages come to: a plain Windows one, never shown, its
-    messages handled here as Qt's loop dispatches them (a Qt window is no real window off screen)."""
-
-    CLASS = 'DocklineBadges'
-
-    def __init__(self, hub: 'Badges'):
-        self.hub = hub
-        self._proc = WNDPROC(self.proc)           # kept: Windows calls it for as long as the window lives
-        kernel32 = ctypes.WinDLL('kernel32')
-        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-        instance = kernel32.GetModuleHandleW(None)
+    messages handled as Qt's loop dispatches them (a Qt window is no real window off screen)."""
+    global _class
+    kernel32 = ctypes.WinDLL('kernel32')
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    instance = kernel32.GetModuleHandleW(None)
+    if not _class:
         info = WNDCLASSW()
-        info.lpfnWndProc = ctypes.cast(self._proc, ctypes.c_void_p)
+        info.lpfnWndProc = ctypes.cast(_PROC, ctypes.c_void_p)
         info.hInstance = instance
-        info.lpszClassName = f'{self.CLASS}{id(self)}'
+        info.lpszClassName = 'DocklineBadges'
         user32.RegisterClassW(ctypes.byref(info))
-        self.hwnd = int(user32.CreateWindowExW(0x80, info.lpszClassName, 'Dockline badges', 0x80000000,
-                                               0, 0, 0, 0, None, None, instance, None) or 0)   # tool, popup
-
-    def proc(self, hwnd, message, wparam, lparam):
-        try:
-            if FIRST <= message <= LAST:
-                return self.hub.taskbar_message(message, int(wparam or 0), int(lparam or 0))
-            if message == TASKBAR_CREATED:              # Explorer started again: name ours once it has
-                QTimer.singleShot(2000, self.hub.hook)
-        except Exception as error:                      # never into Windows' hands
-            print(f'badges: {error}', file=sys.stderr)
-        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
-
-    def close(self) -> None:
-        if self.hwnd:
-            user32.DestroyWindow(self.hwnd)
-            self.hwnd = 0
+        _class = 'DocklineBadges'
+    hwnd = int(user32.CreateWindowExW(0x80, _class, 'Dockline badges', 0x80000000,      # tool, popup
+                                      0, 0, 0, 0, None, None, instance, None) or 0)
+    if hwnd:
+        _windows[hwnd] = hub
+    return hwnd
 
 
 class Badges(QObject):
@@ -141,7 +146,7 @@ class Badges(QObject):
     def __init__(self):
         super().__init__()
         self.badges: dict[int, QPixmap] = {}       # window -> the badge its app laid over its button
-        self.window: _Window | None = None
+        self.hwnd = 0                              # the hidden window
         self.taskbar = 0                           # the taskbar's own window, which every message goes on to
         self.hooked = False
         self.keeper = QTimer(self)                 # Explorer may take its property back: name ours again
@@ -150,13 +155,13 @@ class Badges(QObject):
 
     # -- the property
     def own(self) -> int:
-        return self.window.hwnd if self.window is not None else 0
+        return self.hwnd
 
     def start(self) -> None:
         if user32 is None:
             return
-        if self.window is None:
-            self.window = _Window(self)
+        if not self.hwnd:
+            self.hwnd = _make_window(self)
         self.hook()
         self.keeper.start()
 
@@ -188,6 +193,14 @@ class Badges(QObject):
             back = self.taskbar if _alive(self.taskbar) else taskbars_own(tray)
             if back:
                 user32.SetPropW(tray, PROP, back)
+
+    def close(self) -> None:
+        """Given back, and the hidden window gone."""
+        self.stop()
+        if self.hwnd:
+            _windows.pop(self.hwnd, None)
+            user32.DestroyWindow(self.hwnd)
+            self.hwnd = 0
 
     # -- the messages
     def taskbar_message(self, message: int, wparam: int, lparam: int) -> int:
