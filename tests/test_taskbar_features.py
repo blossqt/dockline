@@ -3466,6 +3466,7 @@ class MediaAndAppLinksTests(Temp):
                 finally:
                     child.kill()
                     child.wait()
+                    child.stdout.close()
 
 
 class DesktopGlassTests(unittest.TestCase):
