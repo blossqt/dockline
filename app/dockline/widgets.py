@@ -481,6 +481,7 @@ class AppsTile(Tile):
         self.held = QPointF()                     # where the dragged icon was taken, from its centre
         self.flashing: set[int] = set()           # windows asking for attention, as the taskbar shows them
         badges.hub().changed.connect(self.update)  # an app laid a badge over its button, or took it off
+        self.known_ids: dict = {}                 # windows' and pins' AppUserModelIDs, for packaged apps' badges
         self.dwell = QTimer(self)                 # resting on an app: its windows' previews
         self.dwell.setSingleShot(True)
         self.dwell.setInterval(450)
@@ -1131,9 +1132,15 @@ class AppsTile(Tile):
             painter.setPen(Qt.NoPen)
             painter.setBrush(L.ink(painter, target, look.c(look.track)))
             painter.drawRoundedRect(target, size * 0.2, size * 0.2)
-        badge = badges.hub().badge(w.hwnd for w in group.windows) if self.dock.cfg['app_badges'] else None
-        if badge is not None:                          # as the taskbar lays it: over the icon's lower right
-            self.paint_badge(painter, badge, target)
+        if self.dock.cfg['app_badges']:               # as the taskbar lays them: over the icon's lower right
+            hub = badges.hub()
+            badge = hub.badge(w.hwnd for w in group.windows)
+            if badge is not None:
+                self.paint_badge(painter, badge, target)
+            elif hub.store:
+                value = hub.store_badge(self.badge_ids(group))
+                if value:
+                    self.paint_count(painter, value, target)
         started = self.launches.get(key)
         if group.windows or started is not None:
             front = self.bars(key, 1.0 if focused else 0.0)
@@ -1160,6 +1167,60 @@ class AppsTile(Tile):
         ratio = painter.device().devicePixelRatioF() if painter.device() is not None else 1.0
         sized = self.sized_icon(badge, side * ratio * painter.transform().m11())
         painter.drawPixmap(spot, sized, QRectF(sized.rect()))
+
+    def badge_ids(self, group: win.Group) -> list[str]:
+        """The app's AppUserModelIDs, as a packaged app's badge is kept by: its own, its windows', or
+        its pinned shortcut's. Looked up once per window and shortcut."""
+        ids = [group.app_id]
+        known = self.known_ids
+        for window in group.windows:
+            if window.hwnd not in known:
+                try:
+                    known[window.hwnd] = win.app_id_of(window)[0]
+                except OSError:
+                    known[window.hwnd] = ''
+            ids.append(known[window.hwnd])
+        if group.pinned and group.path.lower().endswith('.lnk'):
+            if group.path not in known:
+                try:
+                    known[group.path] = win.file_app_id(group.path)
+                except OSError:
+                    known[group.path] = ''
+            ids.append(known[group.path])
+        if len(known) > 400:
+            for stale in list(known)[:200]:
+                del known[stale]
+        return ids
+
+    GLYPHS = {'available': '#2fb344', 'away': '#f2b705', 'busy': '#e5484d', 'unavailable': '#8a8a8a',
+              'paused': '#8a8a8a', 'playing': '#2fb344', 'newmessage': '#3b82f6', 'activity': '#3b82f6'}
+
+    def paint_count(self, painter: QPainter, value: str, icon: QRectF) -> None:
+        """A packaged app's badge: its count in a red pill, or a dot for a glyph (away, busy...)."""
+        from . import suitetheme
+        side = icon.width() * self.BADGE * 0.85
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        if value.isdigit():
+            words = value if int(value) < 100 else '99+'
+            font = L.font(side * 0.68, 700)
+            metrics = QFontMetricsF(font)
+            width = max(side, metrics.horizontalAdvance(words) + side * 0.55)
+            pill = QRectF(icon.right() + side * 0.2 - width, icon.bottom() + side * 0.2 - side, width, side)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor('#e5484d'))
+            painter.drawRoundedRect(pill, side / 2, side / 2)
+            painter.setFont(font)
+            painter.setPen(QColor('white'))
+            box, align = suitetheme.line_rect(metrics, pill, Qt.AlignCenter, words)
+            painter.drawText(box, int(align), words)
+        else:
+            dot = side * 0.72
+            spot = QRectF(icon.right() + side * 0.12 - dot, icon.bottom() + side * 0.12 - dot, dot, dot)
+            painter.setPen(QPen(QColor(0, 0, 0, 90), 1))
+            painter.setBrush(QColor(self.GLYPHS.get(value.lower(), '#e5484d')))
+            painter.drawEllipse(spot)
+        painter.restore()
 
     def paint(self, painter, rect, look):
         if self.magnified():

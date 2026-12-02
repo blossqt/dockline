@@ -546,6 +546,33 @@ def window_app_id(hwnd) -> str:
         _com_release(store)
 
 
+shell32.SHGetPropertyStoreFromParsingName.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_int,
+                                                     ctypes.c_void_p, ctypes.c_void_p]
+shell32.SHGetPropertyStoreFromParsingName.restype = ctypes.c_long
+
+
+def file_app_id(path: str) -> str:
+    """The AppUserModelID a shortcut names (a pinned Store app's), or ''."""
+    if not path:
+        return ''
+    _ole32.CoInitializeEx(None, 0x2)
+    store = ctypes.c_void_p()
+    if shell32.SHGetPropertyStoreFromParsingName(path, None, 0, ctypes.byref(_IID_IPropertyStore),
+                                                 ctypes.byref(store)) < 0 or not store:
+        return ''
+    try:
+        value = _PROPVARIANT()
+        if _com(store, 5, ctypes.byref(_PKEY_AppUserModel_ID), ctypes.byref(value),
+                argtypes=(ctypes.c_void_p, ctypes.c_void_p)) < 0:
+            return ''
+        try:
+            return ctypes.wstring_at(value.pointer) if value.vt == _VT_LPWSTR and value.pointer else ''
+        finally:
+            _ole32.PropVariantClear(ctypes.byref(value))
+    finally:
+        _com_release(store)
+
+
 def app_id_of(window: 'Window') -> tuple[str, bool]:
     """A window's app as the taskbar knows it: its AppUserModelID, and whether that is a package's."""
     packaged = package_app_id(window.pid)
