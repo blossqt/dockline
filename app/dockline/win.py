@@ -1070,7 +1070,10 @@ def front_on_display(own_pid: int, device: str | None):
     frame counter), tool windows, owned pop-ups and minimised or hidden windows don't count; the
     desktop, Start and the dock's own windows are not full screen. (hwnd, info), or (0, None)."""
     hwnd = user32.GetForegroundWindow()
-    if hwnd:
+    # The desktop spans every display, and Windows puts it on the biggest one: a click on the other
+    # display's desktop made it the "front" window of the game's display, and the bar came up over
+    # the game (2026-12-02). With the desktop in focus, the z-order says what is in front.
+    if hwnd and _class_name(hwnd) not in DESKTOP_CLASSES:
         info = _on_display(hwnd, device)
         if info is not None:
             return hwnd, info
@@ -1082,7 +1085,7 @@ def front_on_display(own_pid: int, device: str | None):
         ex = user32.GetWindowLongPtrW(candidate, GWL_EXSTYLE)
         if ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) or user32.GetWindow(candidate, GW_OWNER):
             return True
-        if _class_name(candidate) in OVERLAY_CLASSES or window_pid(candidate) == own_pid:
+        if _class_name(candidate) in OVERLAY_CLASSES | DESKTOP_CLASSES or window_pid(candidate) == own_pid:
             return True
         cloaked = wintypes.DWORD()
         dwmapi.DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
@@ -1127,7 +1130,15 @@ def covers_display(style: int, zoomed: bool, rect, whole, work) -> bool:
                                          # window stops above it, so one covering the screen is full screen:
                                          # a browser maximised, then put full screen for a video, stays
                                          # "maximised", and the docked bar stayed over the video (0.5.52).
-    return rect[0] <= whole[0] and rect[1] <= whole[1] and rect[2] >= whole[2] and rect[3] >= whole[3]
+    # A pixel or two short counts: VALORANT in windowed full screen shrinks to 1920x1079 while another
+    # display has the focus (Unreal does it so Windows doesn't take it for a real full-screen app), and
+    # the bar came up over the game (2026-12-02).
+    slack = FULL_SLACK
+    return rect[0] <= whole[0] + slack and rect[1] <= whole[1] + slack and rect[2] >= whole[2] - slack \
+        and rect[3] >= whole[3] - slack
+
+
+FULL_SLACK = 2   # px a full-screen window may fall short of each edge of its display
 
 
 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]

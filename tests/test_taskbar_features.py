@@ -1429,6 +1429,9 @@ class WindowsTests(unittest.TestCase):
         self.assertTrue(win.covers_display(bare, False, (-1920, 719, 0, 1919), (-1920, 719, 0, 1919),
                                            (-1920, 719, 0, 1854)), 'on the second display')
         self.assertFalse(win.covers_display(bare, False, (0, 0, 800, 600), whole, docked), 'a small pop-up')
+        self.assertTrue(win.covers_display(bare, False, (0, 0, 1920, 1079), whole, docked),
+                        'VALORANT windowed full screen while another display has the focus')
+        self.assertFalse(win.covers_display(bare, False, (0, 0, 1920, 1000), whole, docked), 'well short')
 
 
 class NoticesTests(Temp):
@@ -3433,6 +3436,40 @@ class MediaAndAppLinksTests(Temp):
             self.assertIsInstance(win.full_screen_in_front(os.getpid(), device), bool)
             if hwnd:
                 self.assertIsNotNone(info, 'a front window comes with its display')
+
+    def test_desktop_in_focus_on_another_display_keeps_full_screen_hidden(self):
+        """A click on the other display's desktop: the desktop spans every display and Windows puts it
+        on the biggest, so it became the game's display's front window and the bar came up over the
+        game (2026-12-02). Every display is tried: a full-screen window there, the desktop in focus."""
+        import subprocess
+        from unittest import mock
+        desktop = win.user32.FindWindowW('Progman', None)
+        self.assertTrue(desktop, 'the desktop window')
+        cover = ('import ctypes,sys,time\n'
+                 'from ctypes import wintypes\n'
+                 'u=ctypes.windll.user32\n'
+                 'u.CreateWindowExW.restype=wintypes.HWND\n'
+                 'u.CreateWindowExW.argtypes=[wintypes.DWORD,wintypes.LPCWSTR,wintypes.LPCWSTR,wintypes.DWORD,'
+                 'ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.HWND,wintypes.HMENU,wintypes.HINSTANCE,wintypes.LPVOID]\n'
+                 'l,t,r,b=map(int,sys.argv[1:5])\n'
+                 'h=u.CreateWindowExW(8,"STATIC","cover",0x90000000,l,t,r-l,b-t,None,None,None,None)\n'
+                 'print(h,flush=True)\n'
+                 'time.sleep(30)\n')
+        for device, (whole, _work) in win.monitors().items():
+            with self.subTest(device=device):
+                child = subprocess.Popen([sys.executable, '-c', cover, *map(str, whole)], stdout=subprocess.PIPE,
+                                         creationflags=0x08000000)
+                try:
+                    hwnd = int(child.stdout.readline())
+                    self.assertTrue(hwnd)
+                    with mock.patch.object(win.user32, 'GetForegroundWindow', lambda: desktop):
+                        front, _info = win.front_on_display(os.getpid(), device)
+                        self.assertEqual(front, hwnd, 'the full-screen window is in front, not the desktop')
+                        self.assertTrue(win.full_screen_in_front(os.getpid(), device))
+                finally:
+                    child.kill()
+                    child.wait()
+                    child.stdout.close()
 
 
 class DesktopGlassTests(unittest.TestCase):
