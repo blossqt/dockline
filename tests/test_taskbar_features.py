@@ -3516,6 +3516,18 @@ class BadgeTests(unittest.TestCase):
 
     NOTEPAD = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'notepad.exe')
 
+    def window(self) -> int:
+        """A real top-level window (a Qt one is no real window off screen)."""
+        from dockline import badges
+        hwnd = int(badges.user32.CreateWindowExW(0x80, 'STATIC', 'Dockline badge test', 0x80000000,
+                                                 0, 0, 10, 10, None, None, None, None) or 0)
+        self.assertTrue(hwnd)
+        return hwnd
+
+    def gone(self, hwnd: int) -> None:
+        from dockline import badges
+        badges.user32.DestroyWindow(hwnd)
+
     def icon(self, size=16):
         handle = win.file_icon(self.NOTEPAD, 0, size)
         if not handle:
@@ -3525,8 +3537,7 @@ class BadgeTests(unittest.TestCase):
     def test_badge_kept_then_taken_off(self):
         from dockline import badges
         hub = badges.Badges()
-        window = QWidget()
-        hwnd = int(window.winId())
+        hwnd = self.window()
         seen = []
         hub.changed.connect(lambda: seen.append(1))
         icon = self.icon()
@@ -3542,17 +3553,17 @@ class BadgeTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         hub.set_badge(hwnd, 0)                           # nothing to take off: no repaint
         self.assertEqual(len(seen), 2)
-        window.close()
+        self.gone(hwnd)
 
     def test_closed_windows_lose_their_badges(self):
         from dockline import badges
         hub = badges.Badges()
-        window = QWidget()
-        hwnd = int(window.winId())
+        hwnd = self.window()
         icon = self.icon()
         hub.set_badge(hwnd, icon)
         win.destroy_icon(icon)
-        window.destroy()
+        self.assertIsNotNone(hub.badge([hwnd]))
+        self.gone(hwnd)
         hub.prune()
         self.assertEqual(hub.badges, {})
 
@@ -3597,11 +3608,7 @@ class BadgeTests(unittest.TestCase):
             self.assertTrue(hub.hooked)
             self.assertEqual(int(user32.GetPropW(tray, badges.PROP) or 0), hub.own())
             self.assertTrue(hub.taskbar and hub.taskbar != hub.own())
-            window = QWidget()
-            window.setWindowTitle('Dockline badge test')
-            window.show()
-            APP.processEvents()
-            hwnd = int(window.winId())
+            hwnd = self.window()
 
             ole32 = ctypes.OleDLL('ole32')
             ole32.CoInitialize(None)
@@ -3638,7 +3645,7 @@ class BadgeTests(unittest.TestCase):
             APP.processEvents()
             self.assertIsNone(hub.badge([hwnd]))
             call(2)(taskbar)                                                      # Release
-            window.close()
+            self.gone(hwnd)
         finally:
             hub.stop()
         self.assertEqual(int(user32.GetPropW(tray, badges.PROP) or 0), before or badges.taskbars_own(tray))
@@ -3650,11 +3657,10 @@ class BadgeTests(unittest.TestCase):
             self.skipTest('no Windows taskbar')
         user32 = badges.user32
         before = int(user32.GetPropW(tray, badges.PROP) or 0)
-        window = QWidget()
-        gone = int(window.winId())
+        gone = self.window()
         try:
             user32.SetPropW(tray, badges.PROP, gone)
-            window.destroy()                                                       # the dock crashed
+            self.gone(gone)                                                        # the dock crashed
             badges.give_back()
             self.assertEqual(int(user32.GetPropW(tray, badges.PROP) or 0), badges.taskbars_own(tray))
         finally:
