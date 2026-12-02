@@ -137,26 +137,27 @@ def open_hidden_icons() -> bool:
     return _press(_tray_buttons(), _choose)
 
 
-def task_button(buttons, title: str):
-    """The task button Explorer shows for a window titled title. Its name is the title, sometimes with
-    the count of the app's windows after it ('Zen Installer is requesting your permission - 1 running
-    window'), so a name that is the title or starts with it is taken."""
-    want = ' '.join(title.split()).lower()
-    if not want:
-        return None
-    for button in buttons:
-        name = ' '.join(button[1].split()).lower()
-        if name == want or name.startswith(want + ' '):
-            return button
+def task_button(buttons, *names: str):
+    """The task button Explorer shows for a window. Explorer names it after the window's title, or,
+    when it groups an app's windows, after the app ('Notepad - 1 running window'), so each of names
+    (title first, then the program's name) is tried in turn: a button whose name is it, or starts
+    with it followed by a space, is taken."""
+    for want in (' '.join(name.split()).lower() for name in names):
+        if not want:
+            continue
+        for button in buttons:
+            name = ' '.join(button[1].split()).lower()
+            if name == want or name.startswith(want + ' '):
+                return button
     return None
 
 
-def press_task_button(title: str) -> bool:
+def press_task_button(*names: str) -> bool:
     """Press Explorer's own task button for a window, as a click on Windows' taskbar does. Explorer may
     bring up windows other programs may not: a UAC prompt waiting on the taskbar (consent.exe's, which
     runs as SYSTEM) ignores the ways Dockline brings up other windows."""
     return _press(_taskbar_elements(lambda cls: not cls.startswith('SystemTray.')),
-                  lambda buttons: task_button(buttons, title))
+                  lambda buttons: task_button(buttons, *names))
 
 
 def _press(got, choose) -> bool:

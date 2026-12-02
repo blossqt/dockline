@@ -244,12 +244,12 @@ def bring_up(dock, hwnd: int) -> None:
     win.activate(hwnd)
     if not win.is_uac_request(hwnd):
         return
-    title = win.window_title(hwnd)
+    names = (win.window_title(hwnd), win.program_name(win.process_path(win.window_pid(hwnd))))
 
     def check():
         if win.secure_desktop_up() or not win.user32.IsWindow(hwnd):
             return
-        TaskPress(dock, title).start()
+        TaskPress(dock, names).start()
 
     QTimer.singleShot(UAC_WAIT_MS, check)
 
@@ -259,10 +259,10 @@ class TaskPress(QObject):
     up, so with the taskbar hidden it comes up see-through (as for the hidden icons), the button is
     pressed through UI Automation, and the taskbar goes back as it was."""
 
-    def __init__(self, dock, title: str):
+    def __init__(self, dock, names: tuple[str, ...]):
         super().__init__(dock)
         self.dock = dock
-        self.title = title
+        self.names = names                       # the window's title, then its program's name
         self.taskbar_up = win.taskbar_visible()
         self.started = time.monotonic()
         self.ticker = QTimer(self)
@@ -279,7 +279,7 @@ class TaskPress(QObject):
     def step(self) -> None:
         if self.ticker is None or not self.ticker.isActive():
             return
-        if win.secure_desktop_up() or uia.press_task_button(self.title):
+        if win.secure_desktop_up() or uia.press_task_button(*self.names):
             self.ticker.stop()
             QTimer.singleShot(300, self.finish)          # Explorer brings it up; then the taskbar goes
             return

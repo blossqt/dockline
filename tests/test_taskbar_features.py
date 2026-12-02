@@ -1319,6 +1319,10 @@ class UacRequestTests(unittest.TestCase):
             found = uia.task_button(buttons + [(None, name, 'Taskbar.TaskListButtonAutomationPeer')], title)
             self.assertEqual(found[1], name)
         self.assertIsNone(uia.task_button(buttons, ''))
+        grouped = buttons + [(None, 'Consent UI for administrative applications - 1 running window',
+                              'Taskbar.TaskListButtonAutomationPeer')]          # Explorer groups by app
+        self.assertEqual(uia.task_button(grouped, title, 'Consent UI for administrative applications')[1],
+                         grouped[-1][1])
 
     def _bring_up(self, uac: bool, secure: bool = False, gone: bool = False):
         from unittest import mock
@@ -1326,6 +1330,7 @@ class UacRequestTests(unittest.TestCase):
         with mock.patch.object(win, 'activate') as activate, \
                 mock.patch.object(win, 'is_uac_request', return_value=uac), \
                 mock.patch.object(win, 'window_title', return_value='Zen Installer is requesting your permission'), \
+                mock.patch.object(win, 'program_name', return_value='Consent UI'), \
                 mock.patch.object(win, 'secure_desktop_up', return_value=secure), \
                 mock.patch.object(win.user32, 'IsWindow', return_value=not gone), \
                 mock.patch.object(veil.QTimer, 'singleShot', side_effect=lambda ms, fn: fn()), \
@@ -1336,7 +1341,7 @@ class UacRequestTests(unittest.TestCase):
 
     def test_explorer_button_pressed_when_usual_way_fails(self):
         press = self._bring_up(True)
-        press.assert_called_once_with('dock', 'Zen Installer is requesting your permission')
+        press.assert_called_once_with('dock', ('Zen Installer is requesting your permission', 'Consent UI'))
         press.return_value.start.assert_called_once_with()
 
     def test_no_press_when_prompt_came_up_or_for_other_windows(self):
@@ -1361,13 +1366,13 @@ class UacRequestTests(unittest.TestCase):
                 mock.patch.object(win, 'secure_desktop_up', return_value=False), \
                 mock.patch.object(veil.uia, 'press_task_button', side_effect=[False, True]) as press, \
                 mock.patch.object(veil.QTimer, 'singleShot', side_effect=lambda ms, fn: fn()):
-            task = veil.TaskPress(dock, 'Zen Installer is requesting your permission')
+            task = veil.TaskPress(dock, ('Zen Installer is requesting your permission', 'Consent UI'))
             task.start()
             self.assertEqual(calls, [('clear', True), ('show', True), 'up'])
             task.step()
             self.assertEqual(len(calls), 3)              # not found yet: the taskbar stays up
             task.step()
-            press.assert_called_with('Zen Installer is requesting your permission')
+            press.assert_called_with('Zen Installer is requesting your permission', 'Consent UI')
             self.assertEqual(calls[3:], [('show', False), ('clear', False)])
             task.step()                                  # done: nothing more
             self.assertEqual(press.call_count, 2)
@@ -1378,8 +1383,13 @@ class UacRequestTests(unittest.TestCase):
             self.assertTrue(win.is_uac_request(1))
         with mock.patch.object(win, 'process_path', return_value=r'C:\Program Files\Zen\zen.exe'):
             self.assertFalse(win.is_uac_request(1))
-        with mock.patch.object(win, 'process_path', return_value=''):
+        with mock.patch.object(win, 'process_path', return_value=''), \
+                mock.patch.object(win, 'process_exe', return_value='consent.exe'):
+            self.assertTrue(win.is_uac_request(1))          # its path refused: the process list's name
+        with mock.patch.object(win, 'process_path', return_value=''), \
+                mock.patch.object(win, 'process_exe', return_value=''):
             self.assertFalse(win.is_uac_request(1))
+        self.assertEqual(win.process_exe(os.getpid()).lower(), os.path.basename(sys.executable).lower())
 
 
 class TrayOpeningTests(unittest.TestCase):
