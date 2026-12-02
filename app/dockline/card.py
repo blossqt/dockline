@@ -38,6 +38,7 @@ class Card(QWidget):
         layout.setContentsMargins(pad, pad, pad, pad)  # thinner round a picture (the media card's art)
         layout.addWidget(content)
         self.content = content
+        self.pad = pad
         self.setFixedWidth(width)
         self.picture = None                    # the card as drawn, while it grows open
         self.progress = 1.0
@@ -77,7 +78,8 @@ class Card(QWidget):
         return self._tint
 
     def _desired_height(self) -> int:
-        inner_w = max(1, self.width() - 2 * PAD)
+        inner_w = max(1, self.width() - 2 * self.pad)    # its own rim: PAD fixed the media card's
+        # pages 20 px short of its right edge, a 6 px rim on the left and 26 on the right (2026-12-02)
         self.content.setMinimumWidth(inner_w)
         self.content.setMaximumWidth(inner_w)
         if self.content.layout() is not None:

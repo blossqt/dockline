@@ -3352,6 +3352,12 @@ class MediaAndAppLinksTests(Temp):
         margins = tile.card.layout().contentsMargins()
         self.assertEqual(margins.left(), widgets.MEDIA_PAD)
         self.assertLess(widgets.MEDIA_PAD, 16, 'a thinner rim than the other cards')
+        tile.card.refit()
+        tile.card.layout().activate()
+        content = tile.card.content.geometry()
+        self.assertEqual(content.left(), widgets.MEDIA_PAD)
+        self.assertEqual(tile.card.width() - content.right() - 1, widgets.MEDIA_PAD,
+                         'the same rim on the right as on the left, not the other cards\' 16 px')
         page = tile.carousel.pages[0]
         page.resize(328, widgets._MediaPage.HEIGHT)
         words = page.title_words()
