@@ -16,6 +16,8 @@ def guard(pid: int, hwnd: int) -> int:
         win.remove_app_bar(hwnd)
     from .veil import any_panel, clear_taskbars, set_alpha
     clear_taskbars(False)
+    from .badges import give_back
+    give_back()                                   # apps' badges go to the taskbar again
     if any_panel():
         set_alpha(any_panel(), 255)          # ended while the panel was being placed                         # ended while the tray was open: the taskbar is made opaque
     cfg = Config.load()

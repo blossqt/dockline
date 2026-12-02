@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor, QFontMetricsF, QIcon, QImage, QPainter, QPen, 
 from PySide6.QtWidgets import (QButtonGroup, QFileIconProvider, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
                                QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
-from . import ai, audio, motion, shortcuts, sysinfo, veil, weather, win
+from . import ai, audio, badges, motion, shortcuts, sysinfo, veil, weather, win
 from . import look as L
 from . import suitetheme as _theme
 from .card import Card
@@ -480,6 +480,7 @@ class AppsTile(Tile):
         self._lift = None
         self.held = QPointF()                     # where the dragged icon was taken, from its centre
         self.flashing: set[int] = set()           # windows asking for attention, as the taskbar shows them
+        badges.hub().changed.connect(self.update)  # an app laid a badge over its button, or took it off
         self.dwell = QTimer(self)                 # resting on an app: its windows' previews
         self.dwell.setSingleShot(True)
         self.dwell.setInterval(450)
@@ -556,6 +557,10 @@ class AppsTile(Tile):
 
     def retire(self):
         self.animator.stop()
+        try:
+            badges.hub().changed.disconnect(self.update)
+        except (RuntimeError, TypeError):
+            pass
         layer = getattr(self, '_magnifier', None)
         if layer is not None:
             layer.close()
@@ -1126,6 +1131,9 @@ class AppsTile(Tile):
             painter.setPen(Qt.NoPen)
             painter.setBrush(L.ink(painter, target, look.c(look.track)))
             painter.drawRoundedRect(target, size * 0.2, size * 0.2)
+        badge = badges.hub().badge(w.hwnd for w in group.windows) if self.dock.cfg['app_badges'] else None
+        if badge is not None:                          # as the taskbar lays it: over the icon's lower right
+            self.paint_badge(painter, badge, target)
         started = self.launches.get(key)
         if group.windows or started is not None:
             front = self.bars(key, 1.0 if focused else 0.0)
@@ -1143,6 +1151,15 @@ class AppsTile(Tile):
             painter.setBrush(QColor(0, 0, 0, round(255 * motion.PRESS_DARK * self.pressed)))
             painter.drawRoundedRect(rect, radius, radius)
         painter.restore()
+
+    BADGE = 0.62                 # a badge's size beside its icon's (16 px on the taskbar's 24 px icons is 0.67)
+
+    def paint_badge(self, painter: QPainter, badge: QPixmap, icon: QRectF) -> None:
+        side = icon.width() * self.BADGE
+        spot = QRectF(icon.right() - side * 0.82, icon.bottom() - side * 0.82, side, side)
+        ratio = painter.device().devicePixelRatioF() if painter.device() is not None else 1.0
+        sized = self.sized_icon(badge, side * ratio * painter.transform().m11())
+        painter.drawPixmap(spot, sized, QRectF(sized.rect()))
 
     def paint(self, painter, rect, look):
         if self.magnified():
