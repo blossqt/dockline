@@ -1130,7 +1130,15 @@ def covers_display(style: int, zoomed: bool, rect, whole, work) -> bool:
                                          # window stops above it, so one covering the screen is full screen:
                                          # a browser maximised, then put full screen for a video, stays
                                          # "maximised", and the docked bar stayed over the video (0.5.52).
-    return rect[0] <= whole[0] and rect[1] <= whole[1] and rect[2] >= whole[2] and rect[3] >= whole[3]
+    # A pixel or two short counts: VALORANT in windowed full screen shrinks to 1920x1079 while another
+    # display has the focus (Unreal does it so Windows doesn't take it for a real full-screen app), and
+    # the bar came up over the game (2026-12-02).
+    slack = FULL_SLACK
+    return rect[0] <= whole[0] + slack and rect[1] <= whole[1] + slack and rect[2] >= whole[2] - slack \
+        and rect[3] >= whole[3] - slack
+
+
+FULL_SLACK = 2   # px a full-screen window may fall short of each edge of its display
 
 
 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]

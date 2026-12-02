@@ -1429,6 +1429,9 @@ class WindowsTests(unittest.TestCase):
         self.assertTrue(win.covers_display(bare, False, (-1920, 719, 0, 1919), (-1920, 719, 0, 1919),
                                            (-1920, 719, 0, 1854)), 'on the second display')
         self.assertFalse(win.covers_display(bare, False, (0, 0, 800, 600), whole, docked), 'a small pop-up')
+        self.assertTrue(win.covers_display(bare, False, (0, 0, 1920, 1079), whole, docked),
+                        'VALORANT windowed full screen while another display has the focus')
+        self.assertFalse(win.covers_display(bare, False, (0, 0, 1920, 1000), whole, docked), 'well short')
 
 
 class NoticesTests(Temp):
