@@ -316,11 +316,17 @@ class Badges(QObject):
 
     def store_badge(self, app_ids) -> str:
         """The badge value one of these apps (by AppUserModelID) set through Windows, or ''."""
+        app_ids = [app_id.lower() for app_id in app_ids if app_id]
         for app_id in app_ids:
-            if app_id:
-                found = self.store.get(app_id.lower())
-                if found:
-                    return found
+            found = self.store.get(app_id)
+            if found:
+                return found
+        # a package's app may keep its badge under a slightly different name than its windows give
+        # (Xbox: "...!Microsoft.Xbox.AppL" in the store, "...!Microsoft.Xbox.App" in Start): its package
+        families = {app_id.partition('!')[0] for app_id in app_ids if '!' in app_id}
+        for key, value in self.store.items():
+            if '!' in key and key.partition('!')[0] in families:
+                return value
         return ''
 
 

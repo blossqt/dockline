@@ -3621,6 +3621,8 @@ class BadgeTests(unittest.TestCase):
         hub.store = found
         self.assertEqual(hub.store_badge(['', 'Microsoft.YourPhone_8wekyb3d8bbwe!App']), '9')
         self.assertEqual(hub.store_badge(['Other!App']), '')
+        hub.store['microsoft.gamingapp_8wekyb3d8bbwe!microsoft.xbox.appl'] = '4'     # as on H's PC
+        self.assertEqual(hub.store_badge(['Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App']), '4')
         self.assertIsNone(badges.store_badges(os.path.join(folder, 'missing.db')))
         shutil.rmtree(folder, ignore_errors=True)
 
