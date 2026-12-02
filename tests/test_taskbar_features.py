@@ -3591,6 +3591,64 @@ class BadgeTests(unittest.TestCase):
         self.assertEqual(image.pixelColor(74, 74).name(), '#ff0000')      # a little past it, as a badge
         dock.stop()
 
+    def test_store_badges_read_from_windows_notification_store(self):
+        """Packaged apps' badges (WhatsApp, Phone Link) as Windows keeps them: a count, a glyph, none."""
+        import sqlite3
+        import tempfile
+        import time as _time
+        from dockline import badges
+        folder = tempfile.mkdtemp(prefix='dockline-badges-')
+        path = os.path.join(folder, 'wpndatabase.db')
+        db = sqlite3.connect(path)
+        db.execute('CREATE TABLE NotificationHandler (RecordId INTEGER, PrimaryId TEXT)')
+        db.execute('CREATE TABLE Notification (Id INTEGER, HandlerId INTEGER, Type TEXT, Payload BLOB, ExpiryTime INTEGER)')
+        later = int((_time.time() + 11644473600 + 3600) * 10_000_000)
+        gone = int((_time.time() + 11644473600 - 3600) * 10_000_000)
+        rows = [(1, 'Microsoft.YourPhone_8wekyb3d8bbwe!App', 'badge', b'<badge value="9"/>', later),
+                (2, '5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App', 'badge', b'<badge value="newMessage"/>', 0),
+                (3, 'Old.App!App', 'badge', b'<badge value="3"/>', gone),
+                (4, 'Cleared.App!App', 'badge', b'<badge value="none"/>', 0),
+                (5, 'Toast.App!App', 'toast', b'<toast/>', 0)]
+        for record, app, kind, payload, expiry in rows:
+            db.execute('INSERT INTO NotificationHandler VALUES (?, ?)', (record, app))
+            db.execute('INSERT INTO Notification VALUES (?, ?, ?, ?, ?)', (record, record, kind, payload, expiry))
+        db.commit()
+        db.close()
+        found = badges.store_badges(path)
+        self.assertEqual(found, {'microsoft.yourphone_8wekyb3d8bbwe!app': '9',
+                                 '5319275a.whatsappdesktop_cv1g1gvanyjgm!app': 'newMessage'})
+        hub = badges.Badges()
+        hub.store = found
+        self.assertEqual(hub.store_badge(['', 'Microsoft.YourPhone_8wekyb3d8bbwe!App']), '9')
+        self.assertEqual(hub.store_badge(['Other!App']), '')
+        self.assertIsNone(badges.store_badges(os.path.join(folder, 'missing.db')))
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def test_store_badge_drawn_as_a_count_or_a_dot(self):
+        from PySide6.QtGui import QImage, QPainter
+        from dockline.dock import Dock
+        cfg = Config(None)
+        cfg['widgets'] = ['apps']
+        real = win.app_windows
+        win.app_windows = lambda pid: []
+        try:
+            dock = Dock(cfg, testing=True)
+        finally:
+            win.app_windows = real
+        strip = next(t for t in dock.tiles if t.ID == 'apps')
+        for value in ('9', '123', 'away'):
+            image = QImage(100, 100, QImage.Format_ARGB32_Premultiplied)
+            image.fill(0)
+            painter = QPainter(image)
+            strip.paint_count(painter, value, QRectF(20, 20, 50, 50))
+            painter.end()
+            self.assertEqual(image.pixelColor(30, 30).alpha(), 0, value)          # the icon's middle clear
+            corner = image.pixelColor(68, 68)
+            self.assertGreater(corner.alpha(), 200, value)                        # over its lower right
+        group = win.Group('', app_id='Microsoft.YourPhone_8wekyb3d8bbwe!App')
+        self.assertIn('Microsoft.YourPhone_8wekyb3d8bbwe!App', strip.badge_ids(group))
+        dock.stop()
+
     def test_an_apps_real_call_reaches_the_dock_and_the_taskbar_keeps_it(self):
         """Through Windows itself: ITaskbarList3::SetOverlayIcon on a window comes to the dock's hidden
         window, which keeps the badge and hands the call on; stopping gives the property back."""

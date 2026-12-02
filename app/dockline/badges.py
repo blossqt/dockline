@@ -11,7 +11,11 @@ Quitting - or, after a crash, the watcher - gives the property back."""
 from __future__ import annotations
 
 import ctypes
+import os
+import re
+import sqlite3
 import sys
+import time
 from ctypes import wintypes
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -140,6 +144,44 @@ def _make_window(hub: 'Badges') -> int:
     return hwnd
 
 
+STORE_BADGES = """
+    SELECT h.PrimaryId, n.Payload, n.ExpiryTime FROM Notification n
+    JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Type = 'badge'"""
+VALUE = re.compile(rb'value\s*=\s*"([^"]*)"')
+STORE_EVERY = 2000           # ms between looks at the notification store's files (a stat each)
+
+
+def store_badges(path: str) -> dict[str, str] | None:
+    """The badges packaged apps (WhatsApp, Teams, Outlook, Phone Link) set through Windows' own badge
+    notifications, which Windows keeps in its notification store: {AppUserModelID, lowercase: value},
+    the value a count ("4") or a glyph's name ("newMessage"); None while the store cannot be read."""
+    if not os.path.exists(path):
+        return None
+    try:
+        db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=0.2)
+    except sqlite3.Error:
+        return None
+    try:
+        rows = db.execute(STORE_BADGES).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        db.close()
+    now = int((time.time() + 11644473600) * 10_000_000)        # as Windows counts time (FILETIME)
+    found: dict[str, str] = {}
+    for app, payload, expiry in rows:
+        if not app or payload is None:
+            continue
+        if isinstance(expiry, int) and 0 < expiry < now:
+            continue                                            # run out
+        data = payload if isinstance(payload, bytes) else str(payload).encode('utf-8', 'replace')
+        match = VALUE.search(data)
+        value = match.group(1).decode('utf-8', 'replace').strip() if match else ''
+        if value and value.lower() != 'none' and value != '0':
+            found[str(app).lower()] = value
+    return found
+
+
 class Badges(QObject):
     changed = Signal()
 
@@ -152,6 +194,11 @@ class Badges(QObject):
         self.keeper = QTimer(self)                 # Explorer may take its property back: name ours again
         self.keeper.setInterval(10000)
         self.keeper.timeout.connect(self.check)
+        self.store: dict[str, str] = {}            # packaged apps' badges: AppUserModelID -> value
+        self.store_stamp = None
+        self.store_timer = QTimer(self)
+        self.store_timer.setInterval(STORE_EVERY)
+        self.store_timer.timeout.connect(self.read_store)
 
     # -- the property
     def own(self) -> int:
@@ -164,6 +211,8 @@ class Badges(QObject):
             self.hwnd = _make_window(self)
         self.hook()
         self.keeper.start()
+        self.read_store()
+        self.store_timer.start()
 
     def hook(self) -> None:
         tray = _tray()
@@ -183,8 +232,23 @@ class Badges(QObject):
         if self.hooked:
             self.hook()
 
+    def read_store(self) -> None:
+        from .notices import _written, store_path
+        path = store_path()
+        stamp = tuple(_written(path + suffix) for suffix in ('', '-wal'))
+        if stamp == self.store_stamp:
+            return
+        found = store_badges(path)
+        if found is None:
+            return                                 # busy: looked at again next time
+        self.store_stamp = stamp
+        if found != self.store:
+            self.store = found
+            self.changed.emit()
+
     def stop(self) -> None:
         self.keeper.stop()
+        self.store_timer.stop()
         if user32 is None or not self.hooked:
             return
         self.hooked = False
@@ -249,6 +313,15 @@ class Badges(QObject):
             if found is not None:
                 return found
         return None
+
+    def store_badge(self, app_ids) -> str:
+        """The badge value one of these apps (by AppUserModelID) set through Windows, or ''."""
+        for app_id in app_ids:
+            if app_id:
+                found = self.store.get(app_id.lower())
+                if found:
+                    return found
+        return ''
 
 
 _hub: Badges | None = None
