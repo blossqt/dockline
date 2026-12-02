@@ -1307,7 +1307,7 @@ class TrayButtonTests(unittest.TestCase):
 class UacRequestTests(unittest.TestCase):
     """A UAC prompt Windows parks on the taskbar ('Zen Installer is requesting your permission') did
     not come up from Dockline (2026-12-02). Dockline tries the usual way, then presses Explorer's own
-    task button for it."""
+    task button for it, with the hidden taskbar brought up see-through meanwhile."""
 
     def test_task_button_found_by_window_title(self):
         from dockline import uia
@@ -1320,33 +1320,57 @@ class UacRequestTests(unittest.TestCase):
             self.assertEqual(found[1], name)
         self.assertIsNone(uia.task_button(buttons, ''))
 
-    def _bring_up(self, secure_after: float | None, gone: bool = False):
-        import threading
+    def _bring_up(self, uac: bool, secure: bool = False, gone: bool = False):
         from unittest import mock
-        from dockline import uia
-        started = __import__('time').monotonic()
-        pressed = threading.Event()
-        with mock.patch.object(win, '_activate') as activate, \
+        from dockline import veil
+        with mock.patch.object(win, 'activate') as activate, \
+                mock.patch.object(win, 'is_uac_request', return_value=uac), \
                 mock.patch.object(win, 'window_title', return_value='Zen Installer is requesting your permission'), \
-                mock.patch.object(win, 'secure_desktop_up', side_effect=lambda: secure_after is not None
-                                  and __import__('time').monotonic() - started >= secure_after), \
+                mock.patch.object(win, 'secure_desktop_up', return_value=secure), \
                 mock.patch.object(win.user32, 'IsWindow', return_value=not gone), \
-                mock.patch.object(uia, 'press_task_button', side_effect=lambda t: pressed.set()) as press, \
-                mock.patch.object(win, 'is_uac_request', return_value=True):
-            win.activate(1234)
-            for thread in threading.enumerate():
-                if thread.name == 'uac-request':
-                    thread.join(3)
+                mock.patch.object(veil.QTimer, 'singleShot', side_effect=lambda ms, fn: fn()), \
+                mock.patch.object(veil, 'TaskPress') as press:
+            veil.bring_up('dock', 1234)
             activate.assert_called_once_with(1234)
             return press
 
     def test_explorer_button_pressed_when_usual_way_fails(self):
-        press = self._bring_up(None)
-        press.assert_called_once_with('Zen Installer is requesting your permission')
+        press = self._bring_up(True)
+        press.assert_called_once_with('dock', 'Zen Installer is requesting your permission')
+        press.return_value.start.assert_called_once_with()
 
-    def test_no_press_when_prompt_came_up(self):
-        self._bring_up(0.1).assert_not_called()
-        self._bring_up(None, gone=True).assert_not_called()
+    def test_no_press_when_prompt_came_up_or_for_other_windows(self):
+        self._bring_up(True, secure=True).assert_not_called()
+        self._bring_up(True, gone=True).assert_not_called()
+        self._bring_up(False).assert_not_called()
+
+    def test_task_press_shows_hidden_taskbar_only_meanwhile(self):
+        """With the taskbar hidden it comes up see-through for the press and goes back after."""
+        from unittest import mock
+        from PySide6.QtCore import QObject
+        from dockline import veil
+        QApplication.instance() or QApplication([])
+        dock = QObject()
+        dock.taskbar = mock.Mock()
+        dock.cfg = {'hide_taskbar': True}
+        calls = []
+        with mock.patch.object(win, 'taskbar_visible', return_value=False), \
+                mock.patch.object(veil, 'clear_taskbars', side_effect=lambda on: calls.append(('clear', on))), \
+                mock.patch.object(win, 'show_taskbars', side_effect=lambda on: calls.append(('show', on))), \
+                mock.patch.object(veil, 'bring_up_taskbar', side_effect=lambda: calls.append('up')), \
+                mock.patch.object(win, 'secure_desktop_up', return_value=False), \
+                mock.patch.object(veil.uia, 'press_task_button', side_effect=[False, True]) as press, \
+                mock.patch.object(veil.QTimer, 'singleShot', side_effect=lambda ms, fn: fn()):
+            task = veil.TaskPress(dock, 'Zen Installer is requesting your permission')
+            task.start()
+            self.assertEqual(calls, [('clear', True), ('show', True), 'up'])
+            task.step()
+            self.assertEqual(len(calls), 3)              # not found yet: the taskbar stays up
+            task.step()
+            press.assert_called_with('Zen Installer is requesting your permission')
+            self.assertEqual(calls[3:], [('show', False), ('clear', False)])
+            task.step()                                  # done: nothing more
+            self.assertEqual(press.call_count, 2)
 
     def test_only_consent_windows_are_uac_requests(self):
         from unittest import mock

@@ -813,34 +813,7 @@ def secure_desktop_up() -> bool:
     return False
 
 
-def bring_up_uac_request(hwnd, wait: float = 0.6) -> None:
-    """Bring up a waiting UAC prompt. Tried the usual way first; if the secure desktop has not come up
-    within wait seconds and the request still waits, Explorer's own (hidden) task button for it is
-    pressed, as a click on Windows' taskbar would. Runs on its own thread: the waiting never holds the bar."""
-    import threading
-    title = window_title(hwnd)
-
-    def run():
-        _activate(hwnd)
-        end = time.monotonic() + wait
-        while time.monotonic() < end:
-            if secure_desktop_up() or not user32.IsWindow(hwnd):
-                return
-            time.sleep(0.05)
-        from . import uia
-        uia.press_task_button(title)
-
-    threading.Thread(target=run, name='uac-request', daemon=True).start()
-
-
 def activate(hwnd) -> None:
-    if is_uac_request(hwnd):
-        bring_up_uac_request(hwnd)
-        return
-    _activate(hwnd)
-
-
-def _activate(hwnd) -> None:
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)               # SW_RESTORE
     if user32.SetForegroundWindow(hwnd):

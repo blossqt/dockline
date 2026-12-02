@@ -230,3 +230,72 @@ class Veil(QObject):
             clear_taskbars(False)
         self.dock.veil = None
         self.deleteLater()
+
+
+UAC_WAIT_MS = 500       # how long a UAC request's usual bringing-up gets before Explorer's button is pressed
+TASK_PRESS_SECONDS = 2.0
+
+
+def bring_up(dock, hwnd: int) -> None:
+    """Bring a window to the front, as a click on its taskbar button does. A UAC request Windows parked
+    on the taskbar ('Zen Installer is requesting your permission') is consent.exe's, which runs as
+    SYSTEM and does not come up the usual way (2026-12-02): if the secure desktop has not come up a
+    moment later, Explorer's own task button for it is pressed instead."""
+    win.activate(hwnd)
+    if not win.is_uac_request(hwnd):
+        return
+    title = win.window_title(hwnd)
+
+    def check():
+        if win.secure_desktop_up() or not win.user32.IsWindow(hwnd):
+            return
+        TaskPress(dock, title).start()
+
+    QTimer.singleShot(UAC_WAIT_MS, check)
+
+
+class TaskPress(QObject):
+    """Press Explorer's own task button for a window. Its buttons are only there while the taskbar is
+    up, so with the taskbar hidden it comes up see-through (as for the hidden icons), the button is
+    pressed through UI Automation, and the taskbar goes back as it was."""
+
+    def __init__(self, dock, title: str):
+        super().__init__(dock)
+        self.dock = dock
+        self.title = title
+        self.taskbar_up = win.taskbar_visible()
+        self.started = time.monotonic()
+        self.ticker = QTimer(self)
+        self.ticker.timeout.connect(self.step)
+
+    def start(self) -> None:
+        if not self.taskbar_up:
+            clear_taskbars(True)
+            self.dock.taskbar.hold(TASK_PRESS_SECONDS + 1.0)
+            win.show_taskbars(True)
+            bring_up_taskbar()
+        self.ticker.start(50)
+
+    def step(self) -> None:
+        if self.ticker is None or not self.ticker.isActive():
+            return
+        if win.secure_desktop_up() or uia.press_task_button(self.title):
+            self.ticker.stop()
+            QTimer.singleShot(300, self.finish)          # Explorer brings it up; then the taskbar goes
+            return
+        if time.monotonic() - self.started > TASK_PRESS_SECONDS:
+            if win._class_name(win.user32.GetForegroundWindow()) == 'Shell_TrayWnd':
+                win.press(0x1B)                          # not found: give the keyboard back
+            self.finish()
+
+    def finish(self) -> None:
+        if self.ticker is None:
+            return
+        self.ticker.stop()
+        self.ticker = None
+        if not self.taskbar_up:
+            self.dock.taskbar.hold(0.0)
+            if self.dock.cfg['hide_taskbar']:
+                win.show_taskbars(False)
+            clear_taskbars(False)
+        self.deleteLater()
