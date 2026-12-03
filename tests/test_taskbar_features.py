@@ -1484,6 +1484,21 @@ class WindowsTests(unittest.TestCase):
                         'VALORANT windowed full screen while another display has the focus')
         self.assertFalse(win.covers_display(bare, False, (0, 0, 1920, 1000), whole, docked), 'well short')
 
+    def test_search_is_not_a_full_screen_app(self):
+        # Windows 11 26300 draws Search in ShellHost's display-sized window with no title bar: the bar
+        # slid away while Search was open (2026-12-03). By its class, or by its program for the next one.
+        from unittest import mock
+        info = win._MonitorInfo()
+        for cls, program in (('ShellUXFrameWindowClass', r'C:\Windows\System32\ShellHost.exe'),
+                             ('Windows.UI.Some.NewFrame', r'C:\Windows\SystemApps\X\SearchHost.exe')):
+            with mock.patch.object(win, 'front_on_display', return_value=(7, info)), \
+                    mock.patch.object(win, '_class_name', return_value=cls), \
+                    mock.patch.object(win, 'window_pid', return_value=1234), \
+                    mock.patch.object(win, 'process_path', return_value=program):
+                self.assertFalse(win.full_screen_in_front(1), cls)
+        self.assertFalse(win.shell_program(r'C:\Program Files\Some Game\game.exe'))
+        self.assertTrue(win.shell_program(r'C:\Windows\System32\ShellHost.exe'))
+
 
 class NoticesTests(Temp):
     def store(self):

@@ -186,6 +186,10 @@ def taskbar_visible() -> bool:
 
 START_CLASSES = {'Windows.UI.Core.CoreWindow', 'XamlExplorerHostIslandWindow', 'Shell_TrayWnd',
                  'Shell_SecondaryTrayWnd', 'NotifyIconOverflowWindow', 'TopLevelWindowForOverflowXamlIsland'}
+# ShellHost's window, the size of the whole display and without a title bar, that newer Windows 11
+# builds (26300) draw Search and the flyouts in. Taken for a full-screen game, it slid the bar away
+# while Search was open (2026-12-03). Not in START_CLASSES: the hidden Windows taskbar stays hidden.
+SHELL_FRAME_CLASSES = {'ShellUXFrameWindowClass'}
 
 
 def shell_in_front() -> bool:
@@ -228,12 +232,17 @@ def shell_covering(rect) -> int:
     return front if overlaps else 0
 
 
+def shell_program(path: str) -> bool:
+    """The program at path draws Start, Search or the notification and quick settings panels."""
+    return os.path.basename(path or '').lower() in SHELL_HOSTS
+
+
 def shell_panel(hwnd) -> int:
     """hwnd is Start, Search or another of Windows' own panels (not the taskbar): hwnd, else 0."""
     if not hwnd:
         return 0
     program = os.path.basename(process_path(window_pid(hwnd))).lower()
-    if program in SHELL_HOSTS or (program == 'explorer.exe' and _class_name(hwnd) in IMMERSIVE_CLASSES):
+    if shell_program(program) or (program == 'explorer.exe' and _class_name(hwnd) in IMMERSIVE_CLASSES):
         return hwnd
     return 0
 
@@ -1109,8 +1118,10 @@ def full_screen_in_front(own_pid: int, device: str | None = None) -> bool:
     if not hwnd or info is None:
         return False
     cls = _class_name(hwnd)
-    if cls in DESKTOP_CLASSES or cls in START_CLASSES or window_pid(hwnd) == own_pid:
+    if cls in DESKTOP_CLASSES | START_CLASSES | SHELL_FRAME_CLASSES or window_pid(hwnd) == own_pid:
         return False
+    if shell_program(process_path(window_pid(hwnd))):
+        return False                     # Windows' own Start, Search or a flyout, whatever its window's class
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     box = lambda r: (r.left, r.top, r.right, r.bottom)
