@@ -37,6 +37,7 @@ PEEK_MS = 60          # ms between looks at the pointer (auto-hide), near the ed
 PEEK_FAR_MS = 120     # and while it is tucked away, with the pointer further than PEEK_FAR px from the edge
 PEEK_FAR = 240
 FULL_LOOK_S = 0.5     # s between a docked bar's own looks for a full-screen app on its display
+DEVICE_FRESH_S = 3.0      # seconds a dock trusts its display's Windows name
 ARRIVE_FIRST_MS = 450  # ms a docked bar waits at start for the hidden Windows taskbar to slide away
 WM_QUERYENDSESSION, WM_DISPLAYCHANGE = 0x11, 0x7E
 
@@ -977,9 +978,25 @@ class Dock(QWidget):
     def device(self) -> str:
         """Windows' name for this dock's display (Qt names it by the monitor's model instead): the
         display its own window is on."""
-        if not getattr(self, '_device', ''):
-            self._device = win.monitor_name(int(self.winId())) if not self.testing else ''
+        now = time.monotonic()
+        # Read again every few seconds: Windows renames displays (DISPLAY1 became DISPLAY11 overnight,
+        # 2026-12-02) without anything that moves the dock, and a stale name hides it for nothing.
+        if not getattr(self, '_device', '') or now - getattr(self, '_device_at', 0.0) > DEVICE_FRESH_S:
+            self._device = self.read_device() if not self.testing else ''
+            self._device_at = now
         return self._device
+
+    def read_device(self) -> str:
+        """The Windows name of the display the dock is given (its target screen: Qt keeps a screen's
+        corner in Windows' pixels), not of wherever its window sits now - while it slides in or
+        fades it can be on another, and a bar that asked about the wrong display stayed over a
+        full-screen video on its own (2026-12-02). Its window's display if no corner matches."""
+        if self.screen_alive():
+            corner = self.target_screen.geometry().topLeft()
+            for name, (whole, _work) in win.monitors().items():
+                if (whole[0], whole[1]) == (corner.x(), corner.y()):
+                    return name
+        return win.monitor_name(int(self.winId()))
 
     def my_display(self, hwnd) -> bool:
         return win.monitor_name(hwnd) == self.device
