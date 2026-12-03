@@ -1552,18 +1552,47 @@ def app_mode(name: str) -> None:
 
 
 def _scheme() -> Qt.ColorScheme:
-    """Light or dark as chosen - the app's own choice, else the suite's; Unknown: as Windows is."""
+    """Light or dark as chosen - the app's own choice, else the suite's; as Windows is (its own
+    setting, read here: _windows_scheme), or Unknown where that can't be read."""
     chosen = _app_mode if _app_mode != 'system' else mode()
-    return {'light': Qt.ColorScheme.Light, 'dark': Qt.ColorScheme.Dark}.get(chosen, Qt.ColorScheme.Unknown)
+    scheme = {'light': Qt.ColorScheme.Light, 'dark': Qt.ColorScheme.Dark}.get(chosen)
+    return scheme if scheme is not None else _windows_scheme()
+
+
+def _windows_scheme() -> Qt.ColorScheme:
+    """Windows' own light or dark for apps (Settings > Personalisation > Colours), from its setting.
+    Qt's own idea of it can go wrong and stay wrong: after a full-screen game closed, Dockline's bar
+    turned to the light glass with dark words while Windows stayed dark (2026-12-03)."""
+    if QGuiApplication.platformName() != 'windows':
+        return Qt.ColorScheme.Unknown
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as key:
+            light = winreg.QueryValueEx(key, 'AppsUseLightTheme')[0]
+    except (OSError, ImportError):
+        return Qt.ColorScheme.Unknown
+    return Qt.ColorScheme.Light if light else Qt.ColorScheme.Dark
 
 
 def _apply_mode(starting: bool = False) -> None:
-    """Show the app light or dark, as chosen. Qt then says the scheme changed, and everything
-    restyles (install). As the app starts, a choice of Windows' leaves Qt as it is."""
+    """Show the app light or dark, as chosen, or as Windows is. Qt then says the scheme changed,
+    and everything restyles (install). As the app starts, nothing known leaves Qt as it is."""
     app = QGuiApplication.instance()
-    if app is None or (starting and _scheme() == Qt.ColorScheme.Unknown):
+    scheme = _scheme()
+    if app is None or (starting and scheme == Qt.ColorScheme.Unknown):
         return
-    app.styleHints().setColorScheme(_scheme())
+    if app.styleHints().colorScheme() != scheme or scheme == Qt.ColorScheme.Unknown:
+        app.styleHints().setColorScheme(scheme)
+
+
+def _keep_scheme() -> None:
+    """Every couple of seconds: light or dark is still as chosen (or as Windows is). Put back at
+    once, whatever turned it - Windows going light or dark, or Qt losing track of it."""
+    app = QGuiApplication.instance()
+    scheme = _scheme()
+    if app is not None and scheme != Qt.ColorScheme.Unknown and app.styleHints().colorScheme() != scheme:
+        app.styleHints().setColorScheme(scheme)
 
 
 def _look_changed() -> None:
@@ -1577,6 +1606,8 @@ def _look_changed() -> None:
         if mode_changed:
             _apply_mode()
         _suite_changed()
+        return
+    _keep_scheme()
 
 
 # --------------------------------------------------------------------------- games
