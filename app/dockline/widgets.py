@@ -1453,7 +1453,14 @@ class AppsTile(Tile):
         super().leaveEvent(event)
 
     def update(self):
-        super().update()
+        try:
+            super().update()
+        except RuntimeError:                     # its Qt side went without retire(): the badge hub's
+            try:                                 # signal still called it (error.log, 934 times by 2026-12-02)
+                badges.hub().changed.disconnect(self.update)
+            except (RuntimeError, TypeError):
+                pass
+            return
         layer = getattr(self, '_magnifier', None)
         if layer is not None and layer.isVisible():
             layer.update()

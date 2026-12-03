@@ -374,7 +374,15 @@ class Previews(QWidget):
         self._listening = True
 
     def sessions_changed(self, _sessions) -> None:
-        if not self.isVisible() or not 0 <= self.index < len(self.strip.groups):
+        try:
+            if not self.isVisible() or not 0 <= self.index < len(self.strip.groups):
+                return
+        except RuntimeError:                         # the panel (or its strip) is gone: stop listening
+            from . import media
+            try:
+                media.media().changed.disconnect(self.sessions_changed)
+            except (RuntimeError, TypeError):
+                pass
             return
         session = self.strip.media_session(self.strip.groups[self.index])
         if (session is None) != (self.session is None):
