@@ -327,6 +327,57 @@ class DockTests(Temp):
             self.assertEqual(peeks[-1], (False, 0))
         dock.hide()
 
+    def test_previews_have_media_buttons_for_a_playing_app(self):
+        """A window playing music (Spotify) gets previous, play/pause and next under its picture, as the
+        taskbar's thumbnail toolbar; a click sends the app its command and the panel stays. Another
+        app's session gives no buttons."""
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from dockline import previews
+        from dockline.media import Session
+        win.app_windows = lambda pid: [win.Window(101, 'Spotify Premium', 7, r'C:\a\Spotify.exe')]
+        dock = self.make()
+        dock.show()
+        tile = self.apps(dock)
+        tile.refresh()
+        panel = previews.Previews(tile)
+        panel.test_sessions = [Session('Chrome', 'Google Chrome', 'A video', 'Channel', True, True, True, True)]
+        panel.show_for(0)
+        plain = panel.height()
+        self.assertEqual(panel.media, {})                                  # not Spotify's: no buttons
+        panel.close_now()
+        panel.test_sessions.append(Session('Spotify.exe', 'Spotify', 'Song', 'Artist', False, True, True, False))
+        panel.show_for(0)
+        self.assertEqual(panel.height(), plain + previews.CONTROLS_H)      # a row deeper for the buttons
+        self.assertEqual(list(panel.media), [101])
+
+        def click(pos):
+            for kind in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+                buttons = Qt.LeftButton if kind != QEvent.MouseButtonRelease else Qt.NoButton
+                event = QMouseEvent(kind, QPointF(pos), QPointF(panel.mapToGlobal(pos.toPoint())), Qt.LeftButton,
+                                    buttons, Qt.NoModifier)
+                {QEvent.MouseMove: panel.mouseMoveEvent, QEvent.MouseButtonPress: panel.mousePressEvent,
+                 QEvent.MouseButtonRelease: panel.mouseReleaseEvent}[kind](event)
+
+        from unittest import mock
+        with mock.patch.object(previews, 'peek', lambda *a, **k: None), \
+                mock.patch.object(win, 'activate', lambda hwnd: self.fail('a media button switched windows')):
+            toggle = panel.control_rect(0, 'toggle').center()
+            click(toggle)
+            self.assertEqual(panel.on_control, 'toggle')
+            panel.grab()                                                   # drawn lit, without errors
+            click(panel.control_rect(0, 'previous').center())
+            click(panel.control_rect(0, 'next').center())                 # Spotify can't skip on: not sent
+        self.assertEqual(panel.sent, [('Spotify.exe', 'toggle'), ('Spotify.exe', 'previous')])
+        self.assertTrue(panel.media[101].playing)                          # shown playing at once
+        self.assertTrue(panel.isVisible())
+        thumb = panel.box(0)
+        self.assertLess(panel.control_rect(0, 'toggle').top(), thumb.bottom())
+        self.assertGreater(panel.control_rect(0, 'toggle').top(), thumb.top() + previews.TITLE_H)
+        panel.close_now()
+        tile.retire()
+        dock.hide()
+
     def test_previews_close_start_that_covers_them(self):
         """Start brought the dock up over a full-screen game and covers the previews: the panel takes
         the front (Start closes as on a click elsewhere), or, if Windows refuses, Esc goes to Start."""
