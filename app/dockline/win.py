@@ -1280,6 +1280,29 @@ def pick_media_window(app_id: str, title: str, windows: list, id_of=lambda w: ''
     return mine[0].hwnd if mine else 0
 
 
+def media_session_for(sessions: list, ids, paths, titles=(), web: bool = False):
+    """The media session an app on the dock is playing, for its previews' play, pause and skip
+    buttons (as Spotify's own thumbnail buttons): one whose AppUserModelID is the app's (ids), else
+    one named after its program (paths; 'Spotify.exe', a browser's 'MSEdge' or 'Chrome'). A browser's
+    web app only takes the browser's session when one of its windows' titles holds what plays.
+    What plays first (sessions come so); None when the app plays nothing."""
+    wanted = {i.lower() for i in ids if i}
+    shorts = {_short(p) for p in paths if p} - {''}
+    names = [t.lower() for t in titles if t]
+    for session in sessions:
+        sid = (session.id or '').lower()
+        if sid and sid in wanted:
+            return session
+    for session in sessions:
+        short = _short(session.id)
+        if not short or not any(short == s or (len(short) >= 4 and short in s) for s in shorts):
+            continue
+        if web and not (session.title and any(session.title.lower() in t for t in names)):
+            continue
+        return session
+    return None
+
+
 def bring_up_media_app(app_id: str, title: str = '') -> bool:
     """Bring up the window playing a media session, or start its app (which, running, shows itself):
     a packaged app through the shell's Apps folder, a desktop one by its running program's file."""

@@ -171,6 +171,9 @@ PEEK_AFTER = 400        # ms resting on a preview before its window is shown alo
 ICON = 16               # a window's icon beside its title
 CLOSE_RED = QColor(196, 43, 28)        # Windows 11's close button under the pointer (#C42B1C)
 CLOSE_PRESSED = QColor(163, 38, 24)    # and pressed
+CONTROLS_H = 40         # the row of play, pause and skip buttons under the previews of an app that plays
+CONTROL_W, CONTROL_GAP = 44, 6
+CONTROLS = ('previous', 'toggle', 'next')
 
 
 class Previews(QWidget):
@@ -205,6 +208,9 @@ class Previews(QWidget):
         self.band: QPixmap | None = None          # the Glass style: the screen behind, along the panel's row
         self.band_at = QPoint()
         self._glide = None
+        self.session = None                       # what the app plays: buttons under its previews
+        self.on_control = ''                      # the button under the pointer
+        self._listening = False
 
     # -- showing
     def show_for(self, index: int) -> None:
@@ -215,8 +221,15 @@ class Previews(QWidget):
         if not windows:
             self.close_now()
             return
-        if index == self.index and self.isVisible() and [w.hwnd for w in windows] == [w.hwnd for w in self.windows]:
+        session = self.strip.media_session(self.strip.groups[index])
+        if index == self.index and self.isVisible() and [w.hwnd for w in windows] == [w.hwnd for w in self.windows] \
+                and (session is None) == (self.session is None):
+            self.session = session
+            self.update()
             return
+        self.session = session
+        self.on_control = ''
+        self.listen()
         was = self.geometry() if self.isVisible() else None
         moving = was is not None and index != self.index
         self.drop_thumbs()
@@ -225,7 +238,7 @@ class Previews(QWidget):
         self.icons = {w.hwnd: self.icons[w.hwnd] for w in windows if w.hwnd in self.icons}
         count = len(windows)
         width = PAD * 2 + count * BOX_W + (count - 1) * GAP
-        height = PAD * 2 + BOX_H
+        height = PAD * 2 + BOX_H + (CONTROLS_H if self.session is not None else 0)
         tile = self.strip.rects()[index] if index < len(self.strip.rects()) else QRectF(0, 0, 40, 40)
         centre = self.strip.mapToGlobal(QPoint(round(tile.center().x()), 0)).x()
         dock = self.strip.dock
@@ -323,6 +336,52 @@ class Previews(QWidget):
 
     def box(self, i: int) -> QRect:
         return QRect(PAD + i * (BOX_W + GAP), PAD, BOX_W, BOX_H)
+
+    # -- play, pause and skip (as Spotify's and a browser's own buttons under the taskbar's preview)
+    def control_rect(self, kind: str) -> QRectF:
+        whole = len(CONTROLS) * CONTROL_W + (len(CONTROLS) - 1) * CONTROL_GAP
+        left = (self.width() - whole) / 2 + CONTROLS.index(kind) * (CONTROL_W + CONTROL_GAP)
+        return QRectF(left, PAD + BOX_H + (CONTROLS_H - 32) / 2, CONTROL_W, 32)
+
+    def control_at(self, pos) -> str:
+        if self.session is None:
+            return ''
+        return next((kind for kind in CONTROLS if self.control_rect(kind).contains(pos)), '')
+
+    def control_allowed(self, kind: str) -> bool:
+        s = self.session
+        return s is not None and {'previous': s.can_previous, 'next': s.can_next, 'toggle': s.can_toggle}[kind]
+
+    def press_control(self, kind: str) -> None:
+        if not self.control_allowed(kind):
+            return
+        from dataclasses import replace
+        session = self.session
+        if kind == 'toggle':                         # shown at once; the next look confirms it
+            self.session = replace(session, playing=not session.playing)
+        self.update()
+        if not self.strip.dock.testing:
+            from . import media
+            media.media().command(session.id, kind)
+            media.media().refresh_soon()
+
+    def listen(self) -> None:
+        """Playing, paused or a new song: the buttons follow while the panel is up."""
+        if self._listening or self.strip.dock.testing:
+            return
+        from . import media
+        media.media().changed.connect(self.sessions_changed)
+        self._listening = True
+
+    def sessions_changed(self, _sessions) -> None:
+        if not self.isVisible() or not 0 <= self.index < len(self.strip.groups):
+            return
+        session = self.strip.media_session(self.strip.groups[self.index])
+        if (session is None) != (self.session is None):
+            self.show_for(self.index)                # the row comes or goes: the panel's height changes
+        elif session != self.session:
+            self.session = session
+            self.update()
 
     def register_thumbs(self) -> None:
         ratio = self.devicePixelRatioF()
@@ -447,6 +506,8 @@ class Previews(QWidget):
                         L.glyph(painter, close, '\ue711', text, 12)
                 if i < len(self.thumbs) and not self.thumbs[i]:
                     L.text(painter, box.adjusted(0, TITLE_H, 0, 0), 'No preview', QColor(140, 140, 150), 12)
+            if self.session is not None:
+                self.paint_controls(painter, text, dark)
         finally:
             L.HALO = halo
         painter.setOpacity(1.0)
@@ -454,6 +515,23 @@ class Previews(QWidget):
             painter.setPen(QPen(QColor(255, 255, 255, 40) if dark else QColor(0, 0, 0, 30), 1))
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
+
+    def paint_controls(self, painter: QPainter, text: QColor, dark: bool) -> None:
+        held = self.pressed[1] if self.pressed is not None and self.pressed[0] == -1 else ''
+        for kind in CONTROLS:
+            rect = self.control_rect(kind)
+            allowed = self.control_allowed(kind)
+            if allowed and kind == self.on_control:
+                painter.setPen(Qt.NoPen)
+                strength = 34 if held == kind else 22
+                painter.setBrush(QColor(255, 255, 255, strength) if dark else QColor(0, 0, 0, strength - 6))
+                painter.drawRoundedRect(rect, 6, 6)
+            name = ('pause' if self.session.playing else 'play') if kind == 'toggle' else \
+                ('prev' if kind == 'previous' else 'next')
+            ink = QColor(text)
+            if not allowed:
+                ink.setAlphaF(ink.alphaF() * 0.35)
+            L.glyph(painter, rect, name, ink, 16 if kind == 'toggle' else 14)
 
     def close_box(self, i: int) -> QRectF:
         box = self.box(i)
@@ -486,12 +564,17 @@ class Previews(QWidget):
     def leaveEvent(self, _):
         self.hover = -1
         self.on_close = False
+        self.on_control = ''
         self.end_peek()
         self.update()
         self.leave_soon()
 
     def mouseMoveEvent(self, event):
         pos = event.position()
+        control = self.control_at(pos)
+        if control != self.on_control:
+            self.on_control = control
+            self.update()
         index = self.index_at(pos.toPoint())
         on_close = index >= 0 and self.close_box(index).contains(pos)
         if on_close != self.on_close:
@@ -516,6 +599,11 @@ class Previews(QWidget):
         return index, ('close' if index >= 0 and self.close_box(index).contains(pos) else 'thumb')
 
     def mousePressEvent(self, event):
+        control = self.control_at(event.position())
+        if control:
+            self.pressed = (-1, control, event.button())
+            self.update()
+            return
         index, part = self.part_at(event.position())
         self.pressed = (index, part, event.button()) if index >= 0 else None
         self.update()
@@ -526,6 +614,11 @@ class Previews(QWidget):
         own menu."""
         pressed, self.pressed = self.pressed, None
         self.update()
+        control = self.control_at(event.position())
+        if control or (pressed is not None and pressed[0] == -1):
+            if pressed == (-1, control, Qt.LeftButton) and event.button() == Qt.LeftButton:
+                self.press_control(control)
+            return
         index, part = self.part_at(event.position())
         if index < 0 or pressed is None or pressed[:3] != (index, part, event.button()):
             return

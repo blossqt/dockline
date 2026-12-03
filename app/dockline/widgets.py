@@ -1168,6 +1168,20 @@ class AppsTile(Tile):
         sized = self.sized_icon(badge, side * ratio * painter.transform().m11())
         painter.drawPixmap(spot, sized, QRectF(sized.rect()))
 
+    def media_session(self, group: win.Group):
+        """What the app is playing (a media session), for its previews' play, pause and skip buttons;
+        None when it plays nothing."""
+        if self.dock.testing:
+            sessions = getattr(self, 'test_sessions', [])
+        else:
+            from . import media
+            sessions = media.media().sessions
+        if not sessions:
+            return None
+        return win.media_session_for(sessions, self.badge_ids(group),
+                                     [group.path] + [w.path for w in group.windows],
+                                     [w.title for w in group.windows], group.web)
+
     def badge_ids(self, group: win.Group) -> list[str]:
         """The app's AppUserModelIDs, as a packaged app's badge is kept by: its own, its windows', or
         its pinned shortcut's. Looked up once per window and shortcut."""

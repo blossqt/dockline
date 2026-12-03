@@ -327,6 +327,53 @@ class DockTests(Temp):
             self.assertEqual(peeks[-1], (False, 0))
         dock.hide()
 
+    def test_previews_have_play_pause_and_skip_for_an_app_that_plays(self):
+        """As Spotify's own buttons under the taskbar's preview: previous, play or pause, next under
+        the previews of an app with a media session; none for an app that plays nothing."""
+        from unittest import mock
+        from dockline import previews
+        from dockline.media import Session
+        win.app_windows = lambda pid: [win.Window(101, 'Spotify Premium', 7, r'C:\a\Spotify.exe')]
+        dock = self.make()
+        dock.show()
+        tile = self.apps(dock)
+        tile.refresh()
+        dock.layout().activate()
+        panel = previews.Previews(tile)
+        with mock.patch.object(previews, 'peek', lambda *a, **k: None):
+            panel.show_for(0)
+            self.assertIsNone(panel.session)
+            plain = panel.height()
+            panel.close_now()
+            tile.test_sessions = [Session('Spotify.exe', 'Spotify', 'Song', 'Artist', True, True, True, False)]
+            panel.show_for(0)
+            self.assertEqual(panel.session.id, 'Spotify.exe')
+            self.assertEqual(panel.height(), plain + previews.CONTROLS_H)
+            self.assertEqual(panel.y() + panel.height(), dock.mapToGlobal(dock.rect().topLeft()).y() - previews.ABOVE)
+            middle = panel.control_rect('toggle').center()
+            self.assertEqual(panel.control_at(middle), 'toggle')
+            self.assertEqual(panel.index_at(middle.toPoint()), -1, 'the buttons are not a preview')
+            panel.press_control('toggle')
+            self.assertFalse(panel.session.playing, 'paused at once')
+            self.assertFalse(panel.control_allowed('next'))
+            panel.grab()                                          # paints without error
+            panel.close_now()
+        dock.hide()
+
+    def test_media_session_found_for_an_app(self):
+        from dockline.media import Session
+        spotify = Session('Spotify.exe', 'Spotify', 'Song', '', True)
+        edge = Session('MSEdge', 'Microsoft Edge', 'Lofi beats', '', False)
+        store = Session('SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify', 'Spotify', 'Song', '', True)
+        found = win.media_session_for
+        self.assertIs(found([spotify, edge], [''], [r'C:\a\Spotify.exe']), spotify)
+        self.assertIs(found([spotify, edge], [''], [r'C:\b\msedge.exe']), edge)
+        self.assertIs(found([spotify, store], ['SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify'], ['x.lnk']), store)
+        self.assertIsNone(found([spotify], [''], [r'C:\a\Discord.exe']))
+        self.assertIsNone(found([edge], [''], [r'C:\b\msedge.exe'], ['Homework Hub'], web=True),
+                          "a web app doesn't take the browser's song")
+        self.assertIs(found([edge], [''], [r'C:\b\msedge.exe'], ['Lofi beats - YouTube'], web=True), edge)
+
     def test_previews_close_start_that_covers_them(self):
         """Start brought the dock up over a full-screen game and covers the previews: the panel takes
         the front (Start closes as on a click elsewhere), or, if Windows refuses, Esc goes to Start."""
