@@ -1276,15 +1276,18 @@ def _short(value: str) -> str:
     return name.split('!')[0].split('_')[0].split('.')[0]
 
 
-def pick_media_window(app_id: str, title: str, windows: list, id_of=lambda w: '') -> int:
+def pick_media_window(app_id: str, title: str, windows: list, id_of=lambda w: '', strict: bool = False) -> int:
     """The window playing a media session: one of its app's (by AppUserModelID, else by program
     name, as Windows names a desktop app's session 'Spotify.exe' and a browser's 'MSEdge' or
     'Chrome'), the one whose title holds what plays if there is one (the browser tab in front);
-    else any window whose title holds it. 0 if none. windows are win.Window, front first."""
+    else any window whose title holds it (not when strict: then only its app's). 0 if none.
+    windows are win.Window, front first."""
     wanted, short, song = (app_id or '').lower(), _short(app_id), (title or '').strip().lower()
     mine = [w for w in windows if wanted and id_of(w).lower() == wanted]
     if not mine and short:
         mine = [w for w in windows if _short(w.path) == short or (len(short) >= 4 and short in _short(w.path))]
+    if strict and not mine:
+        return 0
     named = [w for w in (mine or windows) if song and song in w.title.lower()]
     if named:
         return named[0].hwnd
