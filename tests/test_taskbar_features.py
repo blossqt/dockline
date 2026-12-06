@@ -3225,6 +3225,76 @@ class AppIconTests(Temp):
         self.assertTrue(widgets.small_only(icon(256, 48)))          # a 48 in the corner of a 256
         self.assertFalse(widgets.small_only(icon(256, 220)))        # a real large icon
 
+    def test_relaunch_commands_and_icon_resources_are_read(self):
+        self.assertEqual(win.split_command(r'C:\Program Files\Git\git-bash.exe'),
+                         (r'C:\Program Files\Git\git-bash.exe', ''))           # unquoted, as mintty writes it
+        self.assertEqual(win.split_command(r'"C:\a b\app.exe" --profile 2'), (r'C:\a b\app.exe', '--profile 2'))
+        self.assertEqual(win.split_command(r'C:\Over wolf\launcher.exe -launchapp x'),
+                         (r'C:\Over wolf\launcher.exe', '-launchapp x'))
+        self.assertEqual(win.icon_resource(r'C:\Program Files\Git\git-bash.exe'),
+                         (r'C:\Program Files\Git\git-bash.exe', 0))
+        self.assertEqual(win.icon_resource(r'"C:\x\shell32.dll",-27'), (r'C:\x\shell32.dll', -27))
+        self.assertEqual(win.icon_resource(r'C:\x\app.ico,3'), (r'C:\x\app.ico', 3))
+        self.assertEqual(win.indirect_text('Git Bash'), 'Git Bash')
+        self.assertIsNone(win.window_relaunch(0))                    # no such window
+
+    def git_bash(self, pinned=()):
+        """Git Bash as it runs: mintty.exe's windows, naming git-bash.exe (here stood in by explorer.exe
+        and notepad.exe, programs every PC has) as what starts them, with its icon and name."""
+        system = os.environ.get('SystemRoot', r'C:\Windows')
+        mintty, launcher = os.path.join(system, 'notepad.exe'), os.path.join(system, 'explorer.exe')
+        windows = [win.Window(801, 'ubuntu@host: ~', 30, mintty), win.Window(802, 'MINGW64:/c', 31, mintty)]
+        relaunch = win.Relaunch(launcher, '', launcher, 0, 'Git Bash')
+        self.patched(app_windows=lambda pid: windows, window_app_ids=lambda found: {w.hwnd: '' for w in found},
+                     window_relaunches=lambda found: {w.hwnd: relaunch for w in found},
+                     taskbar_settings=lambda: (True, 0))
+        dock = self.make()
+        dock.cfg['pinned'] = list(pinned)
+        tile = self.apps(dock)
+        tile.refresh()
+        return dock, tile, launcher
+
+    def test_a_window_naming_its_launcher_shows_as_that_app(self):
+        dock, tile, launcher = self.git_bash()
+        self.assertEqual(len(tile.groups), 1)
+        group = tile.groups[0]
+        self.assertEqual(group.path, launcher)                             # starts, pins and opens as git-bash.exe
+        self.assertEqual([w.hwnd for w in group.windows], [801, 802])
+        self.assertEqual(group.icon, (launcher, 0))
+        self.assertEqual(tile.app_name(group), 'Git Bash')
+        self.patched(app_id_of=lambda window: ('GitForWindows.Bash', False), app_id_image=lambda app_id, size: None,
+                     window_icon=lambda hwnd: 0)
+        pixmap = tile.icon_for(group)
+        expected = tile.file_pixmap(launcher, 0, round(dock.tile_height * __import__('dockline.motion').motion.MAGNIFY
+                                                         * tile.ICON), tile.devicePixelRatioF())
+        self.assertEqual(pixmap.toImage(), expected.toImage())           # the launcher's icon, not the window program's
+        dock.deleteLater()
+
+    def test_a_window_naming_its_launcher_joins_the_launchers_pin(self):
+        system = os.environ.get('SystemRoot', r'C:\Windows')
+        dock, tile, launcher = self.git_bash(pinned=[os.path.join(system, 'explorer.exe')])
+        self.assertEqual(len(tile.groups), 1)
+        self.assertTrue(tile.groups[0].pinned)
+        self.assertEqual([w.hwnd for w in tile.groups[0].windows], [801, 802])
+        dock.deleteLater()
+
+    def test_a_relaunch_with_arguments_keeps_its_own_tile(self):
+        system = os.environ.get('SystemRoot', r'C:\Windows')
+        mintty, launcher = os.path.join(system, 'notepad.exe'), os.path.join(system, 'explorer.exe')
+        windows = [win.Window(811, 'Tracker', 30, mintty)]
+        relaunch = win.Relaunch(launcher, '-launchapp tracker', launcher, 0, 'Tracker')
+        self.patched(app_windows=lambda pid: windows, window_app_ids=lambda found: {w.hwnd: '' for w in found},
+                     window_relaunches=lambda found: {w.hwnd: relaunch for w in found},
+                     taskbar_settings=lambda: (True, 0))
+        dock = self.make()
+        tile = self.apps(dock)
+        tile.refresh()
+        group = tile.groups[0]
+        self.assertEqual(group.path, mintty)              # opening the launcher bare would not start this app
+        self.assertEqual(group.icon, (launcher, 0))       # but it still shows the app's own icon and name
+        self.assertEqual(tile.app_name(group), 'Tracker')
+        dock.deleteLater()
+
     def test_placeholder_program_icon_gives_way_to_the_windows_own(self):
         import ctypes
         from dockline import widgets

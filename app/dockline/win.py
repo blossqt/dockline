@@ -293,6 +293,8 @@ class Group:
     pinned: bool = False
     app_id: str = ''          # set when the program's windows belong to several apps (Overwolf's): this one's
     web: bool = False         # a browser's web app (Homework Hub in Edge): its windows share the browser's process
+    icon: tuple[str, int] = ('', 0)   # the icon its windows name for the taskbar (Git Bash's), if any
+    name: str = ''            # the name its windows give for the taskbar ("Git Bash"), if any
 
 
 def window_title(hwnd) -> str:
@@ -490,6 +492,9 @@ class _BITMAPINFOHEADER(ctypes.Structure):
 _IID_IPropertyStore = _GUID.of('886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99')
 _IID_IShellItemImageFactory = _GUID.of('BCC18B79-BA16-442F-80C4-8A59C30C463B')
 _PKEY_AppUserModel_ID = _PROPERTYKEY(_GUID.of('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), 5)
+_PKEY_RelaunchCommand = _PROPERTYKEY(_GUID.of('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), 2)
+_PKEY_RelaunchIconResource = _PROPERTYKEY(_GUID.of('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), 3)
+_PKEY_RelaunchDisplayNameResource = _PROPERTYKEY(_GUID.of('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), 4)
 _VT_LPWSTR = 31
 
 
@@ -538,21 +543,126 @@ def package_app_id(pid: int) -> str:
 
 def window_app_id(hwnd) -> str:
     """The AppUserModelID a window gives itself (as the taskbar groups by), or ''."""
+    return window_strings(hwnd, (_PKEY_AppUserModel_ID,))[0]
+
+
+def window_strings(hwnd, keys) -> list[str]:
+    """Text properties a window gives itself for the taskbar ('' for each it does not give)."""
+    found = [''] * len(keys)
     _ole32.CoInitializeEx(None, 0x2)          # already so on Qt's thread, which is fine
     store = ctypes.c_void_p()
     if shell32.SHGetPropertyStoreForWindow(hwnd, ctypes.byref(_IID_IPropertyStore), ctypes.byref(store)) < 0:
-        return ''
+        return found
     try:
-        value = _PROPVARIANT()
-        if _com(store, 5, ctypes.byref(_PKEY_AppUserModel_ID), ctypes.byref(value),
-                argtypes=(ctypes.c_void_p, ctypes.c_void_p)) < 0:                   # IPropertyStore::GetValue
-            return ''
-        try:
-            return ctypes.wstring_at(value.pointer) if value.vt == _VT_LPWSTR and value.pointer else ''
-        finally:
-            _ole32.PropVariantClear(ctypes.byref(value))
+        for index, key in enumerate(keys):
+            value = _PROPVARIANT()
+            if _com(store, 5, ctypes.byref(key), ctypes.byref(value),
+                    argtypes=(ctypes.c_void_p, ctypes.c_void_p)) < 0:               # IPropertyStore::GetValue
+                continue
+            try:
+                if value.vt == _VT_LPWSTR and value.pointer:
+                    found[index] = ctypes.wstring_at(value.pointer)
+            finally:
+                _ole32.PropVariantClear(ctypes.byref(value))
+        return found
     finally:
         _com_release(store)
+
+
+@dataclass(frozen=True)
+class Relaunch:
+    """What a window tells the taskbar starts it, when that is not its own program: Git Bash's
+    window is mintty.exe's, but names git-bash.exe, its icon and "Git Bash". The taskbar shows
+    such a window as that app, not as the program that drew it."""
+    program: str
+    arguments: str = ''
+    icon: str = ''
+    icon_index: int = 0
+    name: str = ''
+
+
+def split_command(command: str) -> tuple[str, str]:
+    """A command line's program and the rest. An unquoted program may have spaces in its path
+    (mintty gives C:\\Program Files\\Git\\git-bash.exe so): the first .exe ends it."""
+    command = os.path.expandvars(command.strip())
+    if command.startswith('"'):
+        end = command.find('"', 1)
+        if end < 0:
+            return command[1:].strip(), ''
+        return command[1:end].strip(), command[end + 1:].strip()
+    lower = command.lower()
+    end = lower.find('.exe')
+    if end >= 0 and (end + 4 == len(command) or command[end + 4].isspace()):
+        return command[:end + 4], command[end + 4:].strip()
+    program, _, rest = command.partition(' ')
+    return program, rest.strip()
+
+
+def icon_resource(text: str) -> tuple[str, int]:
+    """An icon resource as the shell writes one: "path,index" (a negative index is a resource id),
+    or a plain path (its first icon)."""
+    text = os.path.expandvars(text.strip())
+    path, comma, number = text.rpartition(',')
+    if comma and number.strip().lstrip('-').isdigit():
+        return path.strip().strip('"'), int(number)
+    return text.strip('"'), 0
+
+
+shell32.SHLoadIndirectString.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.UINT, ctypes.c_void_p]
+shell32.SHLoadIndirectString.restype = ctypes.c_long
+
+
+def indirect_text(text: str) -> str:
+    """A name as the shell shows it: "@file,-id" resource strings looked up, others as they are."""
+    if not text.startswith('@'):
+        return text
+    buffer = ctypes.create_unicode_buffer(512)
+    if shell32.SHLoadIndirectString(text, buffer, 512, None) == 0:
+        return buffer.value
+    return ''
+
+
+def window_relaunch(hwnd, own_path: str = '') -> Relaunch | None:
+    """The app a window says it belongs to, when it names one other than its own program
+    (own_path). The taskbar heeds these only on a window that also gives its own AppUserModelID."""
+    app_id, command, icon, name = window_strings(hwnd, (_PKEY_AppUserModel_ID, _PKEY_RelaunchCommand,
+                                                        _PKEY_RelaunchIconResource,
+                                                        _PKEY_RelaunchDisplayNameResource))
+    if not app_id or not command:
+        return None
+    program, arguments = split_command(command)
+    if not program.lower().endswith('.exe') or not os.path.isfile(program):
+        return None
+    icon_path, icon_index = icon_resource(icon) if icon else ('', 0)
+    if icon_path and not os.path.isfile(icon_path):
+        icon_path, icon_index = '', 0
+    found = Relaunch(program, arguments, icon_path, icon_index, indirect_text(name.strip()))
+    if os.path.normcase(program) == os.path.normcase(own_path):
+        return None                            # its own program (a browser profile's window): shown as before
+    return found
+
+
+_relaunches: dict[int, tuple[float, Relaunch | None]] = {}
+
+
+def window_relaunches(windows: list['Window']) -> dict[int, Relaunch]:
+    """Each window's Relaunch, for those that give one. Kept per window while it is open; a window
+    that gives none yet is asked again a little later (a program may set them just after showing it)."""
+    alive = {w.hwnd for w in windows}
+    for hwnd in [h for h in _relaunches if h not in alive]:
+        del _relaunches[hwnd]
+    now = time.monotonic()
+    found: dict[int, Relaunch] = {}
+    for window in windows:
+        known = _relaunches.get(window.hwnd)
+        if known is None or (known[1] is None and now - known[0] > 5.0):
+            try:
+                known = _relaunches[window.hwnd] = (now, window_relaunch(window.hwnd, window.path))
+            except OSError:
+                known = _relaunches[window.hwnd] = (now, None)
+        if known[1] is not None:
+            found[window.hwnd] = known[1]
+    return found
 
 
 shell32.SHGetPropertyStoreFromParsingName.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_int,
