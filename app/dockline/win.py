@@ -608,8 +608,9 @@ def icon_resource(text: str) -> tuple[str, int]:
     return text.strip('"'), 0
 
 
-shell32.SHLoadIndirectString.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.UINT, ctypes.c_void_p]
-shell32.SHLoadIndirectString.restype = ctypes.c_long
+_shlwapi = ctypes.WinDLL('shlwapi')          # SHLoadIndirectString lives here, not in shell32
+_shlwapi.SHLoadIndirectString.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.UINT, ctypes.c_void_p]
+_shlwapi.SHLoadIndirectString.restype = ctypes.c_long
 
 
 def indirect_text(text: str) -> str:
@@ -617,7 +618,7 @@ def indirect_text(text: str) -> str:
     if not text.startswith('@'):
         return text
     buffer = ctypes.create_unicode_buffer(512)
-    if shell32.SHLoadIndirectString(text, buffer, 512, None) == 0:
+    if _shlwapi.SHLoadIndirectString(text, buffer, 512, None) == 0:
         return buffer.value
     return ''
 

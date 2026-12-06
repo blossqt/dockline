@@ -3236,6 +3236,7 @@ class AppIconTests(Temp):
         self.assertEqual(win.icon_resource(r'"C:\x\shell32.dll",-27'), (r'C:\x\shell32.dll', -27))
         self.assertEqual(win.icon_resource(r'C:\x\app.ico,3'), (r'C:\x\app.ico', 3))
         self.assertEqual(win.indirect_text('Git Bash'), 'Git Bash')
+        self.assertTrue(win.indirect_text("@shell32.dll,-21769"))   # a resource name is looked up (Desktop)
         self.assertIsNone(win.window_relaunch(0))                    # no such window
 
     def git_bash(self, pinned=()):
