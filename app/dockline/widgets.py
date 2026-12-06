@@ -821,6 +821,8 @@ class AppsTile(Tile):
         shortcut (its program is the browser)."""
         if group.web and not group.path.lower().endswith('.lnk') and group.windows:
             return group.windows[0].title or 'App'
+        if group.name and not group.path.lower().endswith('.lnk'):
+            return group.name                     # the name its windows give ("Git Bash", not mintty)
         return os.path.splitext(os.path.basename(group.path))[0] or 'App'
 
     def tick(self):
@@ -841,11 +843,16 @@ class AppsTile(Tile):
             elif program and program != path.lower():
                 program_pins.setdefault(program, path.lower())
         apps = self.app_ids_apart(windows)
+        try:
+            launchers = win.window_relaunches(windows)
+        except OSError:
+            launchers = {}
         for window in windows:
             key = (window.path or f'window:{window.hwnd}').lower()
             app_id = apps.get(window.hwnd, '')
             web = shortcuts.web_app_id(app_id)
             path = window.path
+            relaunch = launchers.get(window.hwnd)
             if web:                               # a web app (Homework Hub in Edge): never the browser's tile
                 pin = next((p for p in web_pins if shortcuts.web_app_matches(p, app_id)), '')
                 server = '' if pin else win.web_app_server(window, app_id)   # the program serving its page
@@ -859,12 +866,23 @@ class AppsTile(Tile):
                     key = f'{key}|{app_id.lower()}'
             elif app_id:                          # one of several apps in one program: a tile of its own
                 key = f'{key}|{app_id.lower()}'
+            elif relaunch is not None and not relaunch.arguments:
+                # a window that names the program starting it (Git Bash's mintty names git-bash.exe):
+                # shown as that app, on its pin if there is one, as the taskbar does
+                path = relaunch.program
+                key = path.lower()
+                if key not in groups:
+                    key = program_pins.get(key, key)
             elif key not in groups:
                 key = program_pins.get(key, key)
             group = groups.get(key)
             if group is None:
                 group = groups[key] = win.Group(path, app_id=app_id)
             group.web = group.web or web
+            if relaunch is not None and not group.windows:
+                if relaunch.icon and not group.icon[0]:
+                    group.icon = (relaunch.icon, relaunch.icon_index)
+                group.name = group.name or relaunch.name
             group.windows.append(window)
         # the order the person arranged, then pinned apps, then newly opened ones at the end
         keys = [key for key in self.order if key in groups]
@@ -956,6 +974,12 @@ class AppsTile(Tile):
         path = group.path
         if pixmap is None and path.lower().endswith('.lnk'):
             pixmap, path = self.shortcut_icon(path, size, ratio)
+        if pixmap is None and group.icon[0]:
+            # the icon its windows name for the taskbar: Git Bash's mintty names git-bash.exe's; the
+            # shell's cached icon for mintty.exe was Snipping Tool's on H's PC (2026-12-06)
+            found = self.file_pixmap(group.icon[0], group.icon[1], size, ratio)
+            if found is not None and found.width() >= pixels * 0.5:
+                pixmap = found
         if pixmap is None and web and group.windows and path.lower().endswith('.exe') \
                 and path.lower() != group.windows[0].path.lower() and win.has_own_icon(path):
             pixmap = self.file_pixmap(path, 0, size, ratio)      # the program serving it (HomeworkHub.exe)
