@@ -177,6 +177,10 @@ class SettingsWindow(QWidget):
                            '"Show my taskbar on all displays" and "Show my taskbar apps on".'))
         layout.addWidget(box_frame)
 
+        box_frame, box = section('Timers')
+        self.alarm_slider(box)
+        layout.addWidget(box_frame)
+
         box_frame, box = section('Pinned apps')
         pins_note = note('Adds the apps pinned to the Windows taskbar to the dock. Programs and shortcuts '
                          'dragged onto the dock are pinned too.')
@@ -280,6 +284,37 @@ class SettingsWindow(QWidget):
         check.toggled.connect(lambda on: self.set(key, on, what))
         box.addWidget(holder)
         return check
+
+    def alarm_slider(self, box: QVBoxLayout) -> None:
+        """How loud the Timer and Pomodoro ring, with Play to hear it."""
+        from PySide6.QtWidgets import QSlider
+        from . import alarm
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(label('Alarm volume'))
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(0, 100)
+        slider.setSingleStep(5)
+        slider.setPageStep(10)
+        slider.setValue(int(self.cfg['alarm_volume']))
+        slider.setCursor(Qt.PointingHandCursor)
+        slider.setAccessibleName('Alarm volume')
+        shown = label(f"{int(self.cfg['alarm_volume'])}%", role='dim')
+        shown.setMinimumWidth(44)
+
+        def moved(value):
+            shown.setText(f'{value}%')
+            alarm.set_volume(value)
+            self.set('alarm_volume', value, 'alarm')
+
+        slider.valueChanged.connect(moved)
+        row.addWidget(slider, 1)
+        row.addWidget(shown)
+        row.addWidget(_button('Play', lambda: (alarm.set_volume(slider.value()), alarm.preview())))
+        box.addLayout(row)
+        box.addWidget(note('How loud the Timer and Pomodoro ring when their time is up, as a share of your '
+                           'speakers\' volume.'))
+        self.alarm_volume = slider
 
     def export_settings(self) -> None:
         from pathlib import Path

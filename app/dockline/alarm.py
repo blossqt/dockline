@@ -40,18 +40,106 @@ def ringtone() -> str:
     return ''
 
 
-def _play(on: bool) -> None:
-    """The ringtone on a loop, or silence. Windows plays it on the default speakers or headphones."""
+VOLUME = 40                        # percent, Settings > General > Timers (cfg alarm_volume)
+
+
+def gain(volume: float) -> float:
+    """How loud a volume in percent plays the ringtone: on a loudness curve, as Windows' own sliders
+    feel, so 40% sounds about half as loud as 100% rather than barely quieter."""
+    return max(0.0, min(1.0, volume / 100.0)) ** 2
+
+
+def scaled(source: str, volume: float, into: str) -> str:
+    """The ringtone at a volume, as a WAV file written once beside Dockline's settings. Windows plays
+    it at the speakers' own volume; this is how much of that it takes. The original if it can't be
+    read (not plain PCM)."""
+    import array
+    import wave
+    target = os.path.join(into, f'ringtone-{round(volume)}.wav')
+    if os.path.isfile(target):
+        return target
+    try:
+        with wave.open(source, 'rb') as reader:
+            params = reader.getparams()
+            frames = reader.readframes(params.nframes)
+        width = params.sampwidth
+        factor = gain(volume)
+        if width == 1:                                       # unsigned 8-bit
+            data = bytes(max(0, min(255, round((b - 128) * factor + 128))) for b in frames)
+        elif width in (2, 4):
+            samples = array.array('h' if width == 2 else 'i', frames)
+            top = 2 ** (8 * width - 1) - 1
+            for i, value in enumerate(samples):
+                samples[i] = max(-top - 1, min(top, round(value * factor)))
+            data = samples.tobytes()
+        elif width == 3:
+            out = bytearray(len(frames))
+            for i in range(0, len(frames) - 2, 3):
+                value = int.from_bytes(frames[i:i + 3], 'little', signed=True)
+                out[i:i + 3] = max(-2 ** 23, min(2 ** 23 - 1, round(value * factor))).to_bytes(3, 'little', signed=True)
+            data = bytes(out)
+        else:
+            return source
+        os.makedirs(into, exist_ok=True)
+        for old in os.listdir(into):                         # one volume kept: the last one chosen
+            if old.startswith('ringtone-') and old.endswith('.wav'):
+                try:
+                    os.remove(os.path.join(into, old))
+                except OSError:
+                    pass
+        with wave.open(target + '.part', 'wb') as writer:
+            writer.setparams(params)
+            writer.writeframes(data)
+        os.replace(target + '.part', target)
+        return target
+    except (OSError, EOFError, wave.Error, ValueError):
+        return source
+
+
+def _sound_file() -> str:
+    path = ringtone()
+    if not path:
+        return ''
+    from .config import folder
+    return scaled(path, VOLUME, str(folder() / 'sounds'))
+
+
+def _play(on: bool, loop: bool = True) -> None:
+    """The ringtone at VOLUME on a loop (or once, as Settings' preview), or silence. Windows plays it on
+    the default speakers or headphones, as Dockline's own sound in its volume mixer."""
     import winsound
     if not on:
         winsound.PlaySound(None, 0)
         return
-    path = ringtone()
+    flags = winsound.SND_ASYNC | (winsound.SND_LOOP if loop else 0)
+    if VOLUME <= 0:
+        winsound.PlaySound(None, 0)
+        return
+    path = _sound_file()
     if path:
-        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP
-                           | winsound.SND_NODEFAULT)
+        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_NODEFAULT | flags)
     else:
-        winsound.PlaySound(FALLBACK, winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_LOOP)
+        winsound.PlaySound(FALLBACK, winsound.SND_ALIAS | flags)
+
+
+def set_volume(volume: int) -> None:
+    """Settings' slider moved: a ringing alarm takes the new volume at once."""
+    global VOLUME
+    VOLUME = max(0, min(100, int(volume)))
+    if _sounding:
+        try:
+            play(True)
+        except (RuntimeError, OSError, ImportError):
+            pass
+
+
+def preview() -> None:
+    """Settings' Play: the ringtone once at the chosen volume (unless an alarm is ringing)."""
+    if not _sounding:
+        try:
+            _play(True, loop=False)
+        except (RuntimeError, OSError, ImportError):
+            pass
 
 
 play = _play                       # tests listen here instead
@@ -125,6 +213,8 @@ def ring(tile, title: str, line: str, answers: list[Answer]) -> None:
         row.addWidget(button)
     layout.addLayout(row)
     card = AlarmCard(tile, content, 300)
+    global VOLUME
+    VOLUME = int(tile.dock.cfg.get('alarm_volume', VOLUME))
     _ringing[tile] = card
     _heard.discard(tile)
     _resound()

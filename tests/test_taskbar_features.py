@@ -1257,6 +1257,52 @@ class AlarmTests(Temp):
         self.assertFalse(self.alarm.ringing())
         self.assertEqual(self.sounds, [True, False])
 
+    def test_volume_scales_the_ringtone(self):
+        import array
+        import wave
+        source = self.folder / 'tone.wav'
+        with wave.open(str(source), 'wb') as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(8000)
+            writer.writeframes(array.array('h', [20000, -20000, 1000, 0]).tobytes())
+        self.assertEqual(self.alarm.gain(100), 1.0)
+        self.assertAlmostEqual(self.alarm.gain(40), 0.16)
+        quieter = self.alarm.scaled(str(source), 40, str(self.folder / 'sounds'))
+        with wave.open(quieter, 'rb') as reader:
+            self.assertEqual(list(array.array('h', reader.readframes(4))), [3200, -3200, 160, 0])
+        self.assertEqual(self.alarm.scaled(str(source), 40, str(self.folder / 'sounds')), quieter)
+        other = self.alarm.scaled(str(source), 70, str(self.folder / 'sounds'))
+        self.assertEqual(os.listdir(self.folder / 'sounds'), [os.path.basename(other)])   # one kept
+        broken = self.folder / 'broken.wav'
+        broken.write_bytes(b'not a wave')
+        self.assertEqual(self.alarm.scaled(str(broken), 40, str(self.folder / 'sounds')), str(broken))
+
+    def test_ringing_takes_the_volume_setting(self):
+        dock = self.dock()
+        self.assertEqual(dock.cfg['alarm_volume'], 40)                # softer by default
+        dock.cfg['alarm_volume'] = 25
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        timer.start(1)
+        self.run_out(timer)
+        self.assertEqual(self.alarm.VOLUME, 25)
+        self.alarm.set_volume(60)                                     # Settings' slider while it rings
+        self.assertEqual(self.sounds, [True, True])
+        self.alarm.hush(timer)
+        self.alarm.set_volume(30)
+        self.assertEqual(self.sounds, [True, True, False])
+
+    def test_settings_has_the_alarm_volume(self):
+        from dockline.settings_window import SettingsWindow
+        dock = self.dock()
+        settings = SettingsWindow(dock)
+        try:
+            settings.alarm_volume.setValue(55)
+            self.assertEqual(dock.cfg['alarm_volume'], 55)
+            self.assertEqual(self.alarm.VOLUME, 55)
+        finally:
+            settings.close()
+
     def test_windows_has_a_ringtone(self):
         self.assertTrue(self.alarm.ringtone(), 'no Alarm01.wav or Ring01.wav in Windows\\Media')
 
