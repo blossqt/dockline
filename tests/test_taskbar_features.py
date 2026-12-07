@@ -1114,6 +1114,151 @@ class DockTests(Temp):
         self.assertIsNone(L.frosted_band(band, QRect(0, 90, 400, 200)))   # nothing left to take
 
 
+class AlarmTests(Temp):
+    """Timers ring until answered: a click quiets them, a confirm starts what comes next."""
+
+    def setUp(self):
+        super().setUp()
+        from dockline import alarm
+        self.alarm = alarm
+        self.sounds = []
+        self.real_play = alarm.play
+        alarm.play = self.sounds.append
+        self.real_windows = win.app_windows
+        win.app_windows = lambda pid: []
+
+    def tearDown(self):
+        for tile in list(self.alarm._ringing):
+            self.alarm.stop(tile)
+        self.alarm.play = self.real_play
+        win.app_windows = self.real_windows
+        super().tearDown()
+
+    def dock(self):
+        from dockline.dock import Dock
+        cfg = Config(None)
+        cfg['widgets'] = ['timer', 'pomodoro', 'stopwatch']
+        return Dock(cfg, testing=True)
+
+    def run_out(self, tile):
+        import time
+        tile.ends = time.monotonic() - 1
+        tile.tick()
+
+    def buttons(self, tile):
+        from PySide6.QtWidgets import QPushButton
+        return {b.text(): b for b in self.alarm._ringing[tile].findChildren(QPushButton)}
+
+    def test_pomodoro_rings_until_heard_then_waits_for_confirm(self):
+        dock = self.dock()
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        pomodoro.toggle()
+        self.run_out(pomodoro)
+        self.assertEqual(self.sounds, [True])                     # ringing, on a loop
+        self.assertEqual(pomodoro.phase, 'Break')
+        self.assertIsNone(pomodoro.ends)                          # the break has not started
+        self.assertTrue(dock.busy())                              # a tucked dock stays out for it
+        pomodoro.tick()
+        self.assertIsNone(pomodoro.ends)
+        pomodoro.click_now(pomodoro.rect().center())              # a click on it: quiet, still waiting
+        self.assertEqual(self.sounds, [True, False])
+        self.assertTrue(self.alarm.ringing(pomodoro))
+        self.assertIsNone(pomodoro.ends)
+        self.assertIsNone(pomodoro.card)                          # its own card did not open over it
+        self.buttons(pomodoro)['Start break'].click()             # confirmed: the break starts
+        self.assertFalse(self.alarm.ringing(pomodoro))
+        self.assertIsNotNone(pomodoro.ends)
+        self.assertAlmostEqual(pomodoro.remaining(), pomodoro.BREAK, delta=2)
+        self.run_out(pomodoro)                                    # and after the break, focus waits the same way
+        self.assertEqual((pomodoro.phase, pomodoro.round, pomodoro.ends), ('Focus', 2, None))
+        self.assertIn('Start focus', self.buttons(pomodoro))
+        self.buttons(pomodoro)['Not yet'].click()                 # not yet: quiet, and focus waits, ready
+        self.assertFalse(self.alarm.ringing(pomodoro))
+        self.assertIsNone(pomodoro.ends)
+        self.assertEqual(self.sounds[-1], False)
+
+    def test_pressing_the_card_quiets_it_without_answering(self):
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        dock = self.dock()
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        pomodoro.toggle()
+        self.run_out(pomodoro)
+        card = self.alarm._ringing[pomodoro]
+        press = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(5, 5), QPointF(5, 5), Qt.LeftButton,
+                            Qt.LeftButton, Qt.NoModifier)
+        card.mousePressEvent(press)
+        self.assertEqual(self.sounds, [True, False])
+        self.assertTrue(self.alarm.ringing(pomodoro))
+        self.assertIsNone(pomodoro.ends)
+
+    def test_skip_and_reset_never_ring(self):
+        dock = self.dock()
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        pomodoro.toggle()
+        pomodoro.skip()
+        self.assertEqual(self.sounds, [])
+        self.assertIsNotNone(pomodoro.ends)                       # skipped while running: runs on
+        self.run_out(pomodoro)
+        pomodoro.reset()                                          # reset while ringing: quiet
+        self.assertFalse(self.alarm.ringing())
+        self.assertEqual(self.sounds, [True, False])
+
+    def test_timer_rings_and_again_restarts_it(self):
+        dock = self.dock()
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        timer.start(3)
+        self.run_out(timer)
+        self.assertTrue(self.alarm.ringing(timer))
+        self.assertIsNone(timer.ends)
+        self.assertEqual(set(self.buttons(timer)), {'Done', 'Again'})
+        self.buttons(timer)['Again'].click()
+        self.assertFalse(self.alarm.ringing(timer))
+        self.assertAlmostEqual(timer.remaining(), 180, delta=2)
+        self.run_out(timer)
+        self.buttons(timer)['Done'].click()
+        self.assertIsNone(timer.ends)
+        self.assertEqual(self.sounds, [True, False, True, False])
+
+    def test_one_sound_while_two_ring(self):
+        dock = self.dock()
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        timer.start(1)
+        pomodoro.toggle()
+        self.run_out(timer)
+        self.run_out(pomodoro)
+        self.assertEqual(self.sounds, [True])
+        self.alarm.hush(timer)
+        self.assertEqual(self.sounds, [True])                     # the Pomodoro is still unheard
+        self.buttons(pomodoro)['Not yet'].click()
+        self.assertEqual(self.sounds, [True, False])
+        self.assertTrue(self.alarm.ringing(timer))                # heard, still waiting for its answer
+
+    def test_timers_keep_time_behind_a_full_screen_game(self):
+        dock = self.dock()
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        timer.start(1)
+        import time
+        timer.ends = time.monotonic() - 1
+        dock.full_screen = True
+        dock.tick()
+        self.assertTrue(self.alarm.ringing(timer))
+
+    def test_taking_the_widget_off_stops_it(self):
+        dock = self.dock()
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        timer.start(1)
+        self.run_out(timer)
+        dock.cfg['widgets'] = ['stopwatch']
+        dock.rebuild()
+        self.assertFalse(self.alarm.ringing())
+        self.assertEqual(self.sounds, [True, False])
+
+    def test_windows_has_a_ringtone(self):
+        self.assertTrue(self.alarm.ringtone(), 'no Alarm01.wav or Ring01.wav in Windows\\Media')
+
+
 class DisplayTests(unittest.TestCase):
     """The main dock follows Windows' main display (stand-in displays and docks)."""
 
