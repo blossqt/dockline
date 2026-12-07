@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor, QFontMetricsF, QIcon, QImage, QPainter, QPen, 
 from PySide6.QtWidgets import (QButtonGroup, QFileIconProvider, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
                                QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
-from . import ai, audio, badges, motion, shortcuts, sysinfo, weather, win
+from . import ai, alarm, audio, badges, motion, shortcuts, sysinfo, weather, win
 from . import look as L
 from . import suitetheme as _theme
 from .card import Card
@@ -52,6 +52,23 @@ def _label(value: str, name: str = '') -> QLabel:
         label.setObjectName(name)
     label.setWordWrap(True)
     return label
+
+
+def _span(seconds: float) -> str:
+    """A timer's length in words: '5 min', '1 hour', '1 h 30 min'."""
+    minutes = max(1, round(seconds / 60))
+    hours, rest = divmod(minutes, 60)
+    if not hours:
+        return f'{minutes} min'
+    return f'{hours} h {rest} min' if rest else (f'{hours} hour' if hours == 1 else f'{hours} hours')
+
+
+def _blink(tile, painter, rect: QRectF, look) -> None:
+    """A ringing timer's tile flashes, a second on and a second off, until its ringing is clicked quiet (alarm)."""
+    if alarm.sounding(tile) and int(time.monotonic()) % 2 == 0:     # ticked once a second
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(L.chip(look))
+        painter.drawRoundedRect(rect, 10, 10)
 
 
 def _clock(seconds: float, tenths: bool = False) -> str:
@@ -92,6 +109,7 @@ class Tile(QWidget):
     MIN_WIDTH = 1.2      # narrowest a resizable widget can be dragged
     MAX_WIDTH = 10.0     # widest a resizable widget can be dragged
     PLAIN = False        # no tile background (the apps strip)
+    KEEPS_TIME = False   # ticks on behind a full-screen game too: its time can run out there (alarm)
     STRETCH = False      # takes the dock's spare width
 
     def __init__(self, dock):
@@ -210,6 +228,9 @@ class Tile(QWidget):
     def click_now(self, pos) -> None:
         """A click: what it opens is built in the look its card takes over what is behind it
         (Dock.card_look), the card and everything in it alike."""
+        if alarm.ringing(self):                  # ringing: a click quiets it; its card waits for the answer
+            alarm.clicked(self)
+            return
         self._card_look = self.dock.card_look(self)
         try:
             self.click(pos)
@@ -2930,12 +2951,12 @@ class TimerTile(Tile):
     ABOUT = 'A countdown timer.'
     WIDTH = 2.15
     PRESETS = (1, 3, 5, 10, 15, 25, 45, 60)
+    KEEPS_TIME = True
 
     def setup(self):
         self.length = 5 * 60
         self.ends: float | None = None
         self.left = float(self.length)
-        self.finished_at: float | None = None
         self.big = None
 
     def remaining(self) -> float:
@@ -2945,11 +2966,8 @@ class TimerTile(Tile):
         if self.ends and self.remaining() <= 0:
             self.ends = None
             self.left = float(self.length)
-            self.finished_at = time.monotonic()
-            ctypes.windll.user32.MessageBeep(0x40)
-            self.dock.alert()
-        if self.finished_at and time.monotonic() - self.finished_at > 10:
-            self.finished_at = None
+            alarm.ring(self, "Time's up", f'Your {_span(self.length)} timer has finished.',
+                       [alarm.Answer('Done', None, True), alarm.Answer('Again', self.start)])
         if self.big is not None:
             try:
                 self.big.setText(_clock(self.remaining()))
@@ -2958,13 +2976,10 @@ class TimerTile(Tile):
         self.update()
 
     def paint(self, painter, rect, look):
-        if self.finished_at and int(time.monotonic() * 2) % 2 == 0:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(L.chip(look))
-            painter.drawRoundedRect(rect, 10, 10)
+        _blink(self, painter, rect, look)
         running = self.ends is not None
         main = _clock(self.remaining()) if running or self.left < self.length else 'Timer'
-        sub = 'Done' if self.finished_at else ('Running' if running else ('Paused' if self.left < self.length
+        sub = "Time's up" if alarm.ringing(self) else ('Running' if running else ('Paused' if self.left < self.length
                                                                           else _clock(self.length)))
         self.icon_and_lines(painter, rect, 'timer', main, sub)
 
@@ -2972,8 +2987,8 @@ class TimerTile(Tile):
         if minutes:
             self.length = minutes * 60
             self.left = float(self.length)
+        alarm.stop(self)
         self.ends = time.monotonic() + self.left
-        self.finished_at = None
         self.tick()
 
     def pause(self):
@@ -2983,13 +2998,15 @@ class TimerTile(Tile):
         self.tick()
 
     def reset(self):
+        alarm.stop(self)
         self.ends = None
         self.left = float(self.length)
         self.tick()
 
+    def retire(self):
+        alarm.stop(self)
+
     def click(self, pos):
-        if self.finished_at:
-            self.finished_at = None
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -3128,6 +3145,7 @@ class PomodoroTile(Tile):
     ABOUT = 'Focus rounds of 25 minutes with breaks between them.'
     WIDTH = 2.5
     FOCUS, BREAK, LONG = 25 * 60, 5 * 60, 15 * 60
+    KEEPS_TIME = True
 
     def setup(self):
         self.phase = 'Focus'
@@ -3142,6 +3160,9 @@ class PomodoroTile(Tile):
         return max(0.0, self.ends - time.monotonic()) if self.ends else self.left
 
     def next_phase(self, sound: bool = True):
+        """On to the next phase. Skipped to, it carries on as the last one was (running or paused).
+        Run out to (sound), it waits, ready, ringing until it is answered: started only when asked."""
+        ended = self.phase
         if self.phase == 'Focus':
             self.phase = 'Long break' if self.round % 4 == 0 else 'Break'
             self.length = self.LONG if self.round % 4 == 0 else self.BREAK
@@ -3150,11 +3171,24 @@ class PomodoroTile(Tile):
             self.round = self.round % 4 + 1
             self.length = self.FOCUS
         self.left = float(self.length)
-        running = self.ends is not None
+        running = self.ends is not None and not sound
         self.ends = time.monotonic() + self.left if running else None
         if sound:
-            ctypes.windll.user32.MessageBeep(0x40)
-            self.dock.alert()
+            if ended == 'Focus':
+                title = 'Focus done'
+                line = f'Round {self.round} of 4 is over. Next: a {_span(self.length)} {self.phase.lower()}.'
+            else:
+                title = 'Break over'
+                line = f'Next: round {self.round} of 4, {_span(self.length)} of focus.'
+            alarm.ring(self, title, line, [alarm.Answer(f'Start {self.phase.lower()}', self.begin, True),
+                                           alarm.Answer('Not yet')])
+
+    def begin(self):
+        """The phase waiting, started."""
+        alarm.stop(self)
+        if not self.ends:
+            self.ends = time.monotonic() + self.left
+        self.tick()
 
     def tick(self):
         if self.ends and self.remaining() <= 0:
@@ -3169,11 +3203,15 @@ class PomodoroTile(Tile):
 
     def paint(self, painter, rect, look):
         share = 1 - self.remaining() / self.length if self.length else 0
+        _blink(self, painter, rect, look)
         idle = self.ends is None and self.left == self.length and self.phase == 'Focus' and self.round == 1
+        waiting = alarm.ringing(self) or (self.ends is None and self.left == self.length)
         self.ring_and_lines(painter, rect, share, _clock(self.remaining()),
-                            'Pomodoro' if idle else (self.phase if self.ends else 'Paused'))
+                            'Pomodoro' if idle else (self.phase if self.ends else
+                                                     (f'{self.phase} next' if waiting else 'Paused')))
 
     def toggle(self):
+        alarm.stop(self)
         if self.ends:
             self.left = self.remaining()
             self.ends = None
@@ -3182,12 +3220,17 @@ class PomodoroTile(Tile):
         self.tick()
 
     def skip(self):
+        alarm.stop(self)
         self.next_phase(sound=False)
         self.tick()
 
     def reset(self):
+        alarm.stop(self)
         self.setup()
         self.update()
+
+    def retire(self):
+        alarm.stop(self)
 
     def click(self, pos):
         content = QWidget()
