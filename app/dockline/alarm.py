@@ -129,8 +129,8 @@ def ring(tile, title: str, line: str, answers: list[Answer]) -> None:
     _heard.discard(tile)
     _resound()
     dock = tile.dock
+    dock.alert()                                # a hidden dock comes out, and stays while it rings (busy)
     if not dock.testing:
-        dock.alert()                            # a hidden dock comes out, and stays while it rings (busy)
         card.open()
     tile.update()
 

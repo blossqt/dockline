@@ -915,9 +915,11 @@ class DockTests(Temp):
             from dockline.widgets import REGISTRY
             timer = REGISTRY['timer'](dock)
             timer.ends = clock.monotonic() - 1
-            with mock.patch('ctypes.windll.user32.MessageBeep', lambda kind: None):
+            from dockline import alarm
+            with mock.patch.object(alarm, 'play', lambda on: None):
                 timer.tick()
-            self.assertFalse(dock.tucked)                          # the timer's end brought it out
+                self.assertFalse(dock.tucked)                      # the timer's end brought it out
+                alarm.stop(timer)
             tuck()
             dock.full_screen = True
             dock.notice_arrived()
