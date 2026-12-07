@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QWidget
 from . import look as L
 from . import motion
 from . import suitetheme as theme
-from . import badges, uia, win
+from . import alarm, badges, uia, win
 from .taskbar import Taskbar
 from .ai import AIUsage
 from .weather import Weather
@@ -315,9 +315,9 @@ class Dock(QWidget):
             self.picker.refresh()
 
     def tick(self) -> None:
-        if self.full_screen:
-            return
         for tile in self.tiles:
+            if self.full_screen and not tile.KEEPS_TIME:     # hidden for a game: only the timers go on
+                continue
             try:
                 tile.tick()
             except Exception as error:      # one widget's failure must not stop the others
@@ -357,6 +357,8 @@ class Dock(QWidget):
 
     def stop(self) -> None:
         """Give the screen and the taskbar back."""
+        for tile in self.tiles:
+            alarm.stop(tile)
         self.ai.stop()
         self.notices.stop()
         self.ticker.stop()
@@ -830,7 +832,7 @@ class Dock(QWidget):
         if self.settings_window is not None and self.settings_window.isVisible():
             return True                              # Settings open: the dock stays out to be seen
         for tile in self.tiles:
-            if tile.card is not None or tile._dragging or getattr(tile, '_resizing', False)                     or getattr(tile, 'dragged', None) is not None:
+            if tile.card is not None or alarm.ringing(tile) or tile._dragging or getattr(tile, '_resizing', False)                     or getattr(tile, 'dragged', None) is not None:
                 return True
             if tile.ID == 'apps' and tile.previews_visible():
                 return True

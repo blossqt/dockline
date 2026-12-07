@@ -79,6 +79,22 @@ def _render(folder: Path, offscreen: bool) -> int:
                     except Exception:
                         failures += 1
                         traceback.print_exc()
+            from . import alarm                  # a timer ringing: the card that waits for an answer
+            for tile in dock.tiles:
+                if tile.KEEPS_TIME:
+                    try:
+                        played, alarm.play = alarm.play, lambda on: None
+                        tile.ends = time.monotonic() - 1
+                        tile.tick()
+                        card = alarm._ringing[tile]
+                        card.refit()
+                        card.grab().save(str(folder / f'alarm-{name}-{tile.ID}.png'))
+                        alarm.stop(tile)
+                    except Exception:
+                        failures += 1
+                        traceback.print_exc()
+                    finally:
+                        alarm.play = played
             if True:                                 # Settings and the picker in every style
                 from .picker import Picker
                 from .settings_window import SettingsWindow
