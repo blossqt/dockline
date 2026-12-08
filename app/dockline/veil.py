@@ -238,13 +238,18 @@ TASK_PRESS_SECONDS = 2.0
 
 
 def bring_up(dock, hwnd: int) -> None:
-    """Bring a window to the front, as a click on its taskbar button does. A UAC request Windows parked
-    on the taskbar ('Zen Installer is requesting your permission') is consent.exe's, which runs as
-    SYSTEM and does not come up the usual way (2026-12-02): if the secure desktop has not come up a
-    moment later, Explorer's own task button for it is pressed instead."""
-    win.activate(hwnd)
+    """Bring a window to the front, as a click on its taskbar button does.
+
+    A UAC request Windows parked on the taskbar ('Craft Anything is requesting your permission') is
+    consent.exe's minimised placeholder window. The prompt opens only when that window is switched to
+    while still minimised, as Explorer's click does: SwitchToThisWindow does it (tried live on H's PC,
+    2026-12-08). Restoring it first, as win.activate does, un-minimises the placeholder and the prompt
+    never comes. If the secure desktop still has not come up a moment later, Explorer's own task
+    button for it is pressed instead."""
     if not win.is_uac_request(hwnd):
+        win.activate(hwnd)
         return
+    win.user32.SwitchToThisWindow(hwnd, True)
     path = win.process_path(win.window_pid(hwnd)) or os.path.join(
         os.environ.get('SystemRoot', r'C:\Windows'), 'System32', win.UAC_PROGRAM)    # SYSTEM's path is refused
     names = (win.window_title(hwnd), win.program_name(path))

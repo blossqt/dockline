@@ -1572,6 +1572,7 @@ class UacRequestTests(unittest.TestCase):
         from unittest import mock
         from dockline import veil
         with mock.patch.object(win, 'activate') as activate, \
+                mock.patch.object(win.user32, 'SwitchToThisWindow') as switch, \
                 mock.patch.object(win, 'is_uac_request', return_value=uac), \
                 mock.patch.object(win, 'window_title', return_value='Zen Installer is requesting your permission'), \
                 mock.patch.object(win, 'program_name', return_value='Consent UI'), \
@@ -1580,7 +1581,12 @@ class UacRequestTests(unittest.TestCase):
                 mock.patch.object(veil.QTimer, 'singleShot', side_effect=lambda ms, fn: fn()), \
                 mock.patch.object(veil, 'TaskPress') as press:
             veil.bring_up('dock', 1234)
-            activate.assert_called_once_with(1234)
+            if uac:                      # switched to while still minimised; never restored first
+                switch.assert_called_once_with(1234, True)
+                activate.assert_not_called()
+            else:
+                activate.assert_called_once_with(1234)
+                switch.assert_not_called()
             return press
 
     def test_explorer_button_pressed_when_usual_way_fails(self):
