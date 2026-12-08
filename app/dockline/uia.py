@@ -1,5 +1,6 @@
-"""Pressing the taskbar's "Show Hidden Icons" button through UI Automation (COM, called with ctypes),
-so the Tray widget opens Windows' own panel of background apps: their icons, menus and all."""
+"""Pressing buttons on Windows' own (hidden) taskbar through UI Automation (COM, called with ctypes):
+"Show Hidden Icons", so the Tray widget opens Windows' own panel of background apps, and a window's
+task button, for the few windows only Explorer may bring up (a waiting UAC prompt)."""
 
 from __future__ import annotations
 
@@ -61,6 +62,11 @@ def _text(element, index) -> str:
 
 def _tray_buttons() -> tuple[ctypes.c_void_p, list[tuple[ctypes.c_void_p, str, str]]] | None:
     """The taskbar's notification-area buttons: (automation, [(element, name, class)]) to release."""
+    return _taskbar_elements(lambda cls: cls.startswith('SystemTray.'))
+
+
+def _taskbar_elements(keep) -> tuple[ctypes.c_void_p, list[tuple[ctypes.c_void_p, str, str]]] | None:
+    """The taskbar's elements whose class keep() accepts: (automation, [(element, name, class)])."""
     tray = win.user32.FindWindowW('Shell_TrayWnd', None)
     if not tray:
         return None
@@ -84,7 +90,7 @@ def _tray_buttons() -> tuple[ctypes.c_void_p, list[tuple[ctypes.c_void_p, str, s
             element = ctypes.c_void_p()
             _call(found, ARRAY_ELEMENT, index, ctypes.byref(element), argtypes=(ctypes.c_int, ctypes.c_void_p))
             cls = _text(element, ELEMENT_CLASS)
-            if cls.startswith('SystemTray.'):
+            if keep(cls):
                 buttons.append((element, _text(element, ELEMENT_NAME), cls))
             else:
                 _release(element)
@@ -128,12 +134,38 @@ def _choose(buttons):
 
 def open_hidden_icons() -> bool:
     """Press "Show Hidden Icons": Windows opens the panel of the notification area's other icons."""
-    got = _tray_buttons()
+    return _press(_tray_buttons(), _choose)
+
+
+def task_button(buttons, *names: str):
+    """The task button Explorer shows for a window. Explorer names it after the window's title, or,
+    when it groups an app's windows, after the app ('Notepad - 1 running window'), so each of names
+    (title first, then the program's name) is tried in turn: a button whose name is it, or starts
+    with it followed by a space, is taken."""
+    for want in (' '.join(name.split()).lower() for name in names):
+        if not want:
+            continue
+        for button in buttons:
+            name = ' '.join(button[1].split()).lower()
+            if name == want or name.startswith(want + ' '):
+                return button
+    return None
+
+
+def press_task_button(*names: str) -> bool:
+    """Press Explorer's own task button for a window, as a click on Windows' taskbar does. Explorer may
+    bring up windows other programs may not: a UAC prompt waiting on the taskbar (consent.exe's, which
+    runs as SYSTEM) ignores the ways Dockline brings up other windows."""
+    return _press(_taskbar_elements(lambda cls: not cls.startswith('SystemTray.')),
+                  lambda buttons: task_button(buttons, *names))
+
+
+def _press(got, choose) -> bool:
     if got is None:
         return False
     automation, buttons = got
     try:
-        chosen = _choose(buttons)
+        chosen = choose(buttons)
         if chosen is None:
             return False
         pattern = ctypes.c_void_p()
