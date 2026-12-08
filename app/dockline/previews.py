@@ -9,6 +9,11 @@ dock and the previews included (seen on screen, 2026-11-17); only the taskbar it
 So the peek is drawn here (PeekLayer): a layer over the screen, under the dock and the previews, with
 the screen dimmed and the window's live picture where the window is.
 
+A window playing music or video (Spotify, a YouTube tab) gets previous, play/pause and next under its
+picture, as the taskbar's thumbnail toolbar shows Spotify's. An app's own toolbar buttons live in
+Explorer's taskbar and can't be read from another program, so these come from Windows' media
+sessions (media.py, the ones its media flyout shows), matched to the window that plays.
+
 Moving along the dock, the panel glides from one app to the next and the new previews fade in
 (thumbnails through DWM's own opacity). In the Glass style it is frosted as the cards are: the
 screen behind it blurred, taken once as a band across the screen before it shows, so it can slide."""
@@ -18,8 +23,8 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from . import look as L
@@ -171,6 +176,9 @@ PEEK_AFTER = 400        # ms resting on a preview before its window is shown alo
 ICON = 16               # a window's icon beside its title
 CLOSE_RED = QColor(196, 43, 28)        # Windows 11's close button under the pointer (#C42B1C)
 CLOSE_PRESSED = QColor(163, 38, 24)    # and pressed
+CONTROLS_H = 36                        # the media buttons' row under a playing window's picture
+CONTROL_W, CONTROL_GAP = 40, 6
+CONTROLS = ('previous', 'toggle', 'next')
 
 
 class Previews(QWidget):
@@ -205,6 +213,11 @@ class Previews(QWidget):
         self.band: QPixmap | None = None          # the Glass style: the screen behind, along the panel's row
         self.band_at = QPoint()
         self._glide = None
+        self.media: dict[int, object] = {}        # window -> the media session it plays (media.Session)
+        self.on_control = ''                      # the media button under the pointer: 'previous', 'toggle', 'next'
+        self.test_sessions: list = []             # in tests: the media sessions there are
+        self.sent: list = []                      # in tests: the media commands sent (session id, kind)
+        self._listening = False
 
     # -- showing
     def show_for(self, index: int) -> None:
@@ -215,17 +228,25 @@ class Previews(QWidget):
         if not windows:
             self.close_now()
             return
-        if index == self.index and self.isVisible() and [w.hwnd for w in windows] == [w.hwnd for w in self.windows]:
+        media = self.media_for(windows)
+        if index == self.index and self.isVisible() and [w.hwnd for w in windows] == [w.hwnd for w in self.windows] \
+                and bool(media) == bool(self.media):
+            if media != self.media:
+                self.media = media
+                self.update()
             return
+        self.listen()
         was = self.geometry() if self.isVisible() else None
         moving = was is not None and index != self.index
         self.drop_thumbs()
         self.index = index
         self.windows = windows
+        self.media = media
+        self.on_control = ''
         self.icons = {w.hwnd: self.icons[w.hwnd] for w in windows if w.hwnd in self.icons}
         count = len(windows)
         width = PAD * 2 + count * BOX_W + (count - 1) * GAP
-        height = PAD * 2 + BOX_H
+        height = PAD * 2 + self.box_h()
         tile = self.strip.rects()[index] if index < len(self.strip.rects()) else QRectF(0, 0, 40, 40)
         centre = self.strip.mapToGlobal(QPoint(round(tile.center().x()), 0)).x()
         dock = self.strip.dock
@@ -321,8 +342,127 @@ class Previews(QWidget):
         if win.foreground() == front:
             win.dismiss_shell(front)
 
+    def box_h(self) -> int:
+        """Every preview as tall: a row deeper for the media buttons when any window plays."""
+        return BOX_H + (CONTROLS_H if self.media else 0)
+
     def box(self, i: int) -> QRect:
-        return QRect(PAD + i * (BOX_W + GAP), PAD, BOX_W, BOX_H)
+        return QRect(PAD + i * (BOX_W + GAP), PAD, BOX_W, self.box_h())
+
+    # -- media buttons
+    def media_sessions(self) -> list:
+        if self.strip.dock.testing:
+            return list(self.test_sessions)
+        from . import media
+        return list(media.media().sessions) if media.AVAILABLE else []
+
+    def media_for(self, windows) -> dict:
+        """Which of these windows plays which media session: its app's window whose title holds what
+        plays, else its app's front one; what plays first, one session to a window."""
+        sessions = sorted(self.media_sessions(), key=lambda s: not s.playing)
+        if not sessions or not windows:
+            return {}
+        ids: dict[int, str] = {}
+
+        def id_of(window):
+            if window.hwnd not in ids:
+                try:
+                    ids[window.hwnd] = win.app_id_of(window)[0] or ''
+                except OSError:
+                    ids[window.hwnd] = ''
+            return ids[window.hwnd]
+
+        found = {}
+        for session in sessions:
+            if not (session.can_toggle or session.can_previous or session.can_next):
+                continue
+            hwnd = win.pick_media_window(session.id, session.title, windows, id_of, strict=True)
+            if hwnd and hwnd not in found:
+                found[hwnd] = session
+        return found
+
+    def listen(self) -> None:
+        """Follow the media sessions while open, so play/pause and what plays stay true."""
+        if self._listening or self.strip.dock.testing:
+            return
+        from . import media
+        if media.AVAILABLE:
+            media.media().changed.connect(self.media_changed)
+            self._listening = True
+
+    def media_changed(self, _sessions=None) -> None:
+        if not self.isVisible() or not self.windows:
+            return
+        media = self.media_for(self.windows)
+        if bool(media) != bool(self.media):                # a row of buttons comes or goes: laid out again
+            index = self.index
+            self.close_now()
+            self.show_for(index)
+        elif media != self.media:
+            self.media = media
+            self.update()
+
+    def control_rect(self, i: int, kind: str) -> QRectF:
+        box = self.box(i)
+        width = len(CONTROLS) * CONTROL_W + (len(CONTROLS) - 1) * CONTROL_GAP
+        left = box.x() + (box.width() - width) / 2 + CONTROLS.index(kind) * (CONTROL_W + CONTROL_GAP)
+        return QRectF(left, box.y() + box.height() - CONTROLS_H + 2, CONTROL_W, CONTROLS_H - 8)
+
+    def control_at(self, i: int, pos) -> str:
+        if not 0 <= i < len(self.windows) or self.windows[i].hwnd not in self.media:
+            return ''
+        for kind in CONTROLS:
+            if self.control_rect(i, kind).contains(pos):
+                return kind
+        return ''
+
+    def control_enabled(self, session, kind: str) -> bool:
+        return {'previous': session.can_previous, 'toggle': session.can_toggle, 'next': session.can_next}[kind]
+
+    def press_control(self, i: int, kind: str) -> None:
+        """Send the app the button's command, as the taskbar's thumbnail toolbar does; play/pause
+        shown at once, the next look at the sessions confirms it."""
+        hwnd = self.windows[i].hwnd
+        session = self.media.get(hwnd)
+        if session is None or not self.control_enabled(session, kind):
+            return
+        if self.strip.dock.testing:
+            self.sent.append((session.id, kind))
+        else:
+            from . import media
+            media.media().command(session.id, kind)
+        if kind == 'toggle':
+            from dataclasses import replace
+            self.media[hwnd] = replace(session, playing=not session.playing)
+        self.update()
+
+    def paint_controls(self, painter: QPainter, i: int, session, text: QColor, dark: bool) -> None:
+        pressed = self.pressed is not None and self.pressed[0] == i
+        for kind in CONTROLS:
+            rect = self.control_rect(i, kind)
+            ink = QColor(text)
+            if not self.control_enabled(session, kind):
+                ink.setAlpha(90)
+            elif i == self.hover and self.on_control == kind:          # lit under the pointer, as Windows' own
+                strength = 46 if pressed and self.pressed[1] == 'media:' + kind else 30
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(255, 255, 255, strength) if dark else QColor(0, 0, 0, strength - 8))
+                painter.drawRoundedRect(rect, 5, 5)
+            if kind != 'toggle':
+                L.glyph(painter, rect, 'prev' if kind == 'previous' else 'next', ink, 13)
+                continue
+            painter.setPen(Qt.NoPen)                                  # play and pause drawn as shapes: crisp
+            painter.setBrush(ink)
+            side = 12.0
+            middle = rect.center()
+            if session.playing:
+                bar = side * 0.32
+                for x in (middle.x() - side / 2, middle.x() + side / 2 - bar):
+                    painter.drawRoundedRect(QRectF(x, middle.y() - side / 2, bar, side), bar / 3, bar / 3)
+            else:
+                painter.drawPolygon(QPolygonF([QPointF(middle.x() - side * 0.38, middle.y() - side / 2),
+                                               QPointF(middle.x() + side * 0.5, middle.y()),
+                                               QPointF(middle.x() - side * 0.38, middle.y() + side / 2)]))
 
     def register_thumbs(self) -> None:
         ratio = self.devicePixelRatioF()
@@ -334,7 +474,7 @@ class Previews(QWidget):
                 continue
             size = wintypes.SIZE()
             dwmapi.DwmQueryThumbnailSourceSize(thumb, ctypes.byref(size))
-            area = self.box(i).adjusted(6, TITLE_H, -6, -6)
+            area = self.box(i).adjusted(6, TITLE_H, -6, -6 - (CONTROLS_H if self.media else 0))
             if size.cx > 0 and size.cy > 0:                 # keep the window's shape, centred in the box
                 scale = min(area.width() / size.cx, area.height() / size.cy)
                 w, h = size.cx * scale, size.cy * scale
@@ -382,6 +522,8 @@ class Previews(QWidget):
         self.drop_thumbs()
         self.index = -1
         self.windows = []
+        self.media = {}
+        self.on_control = ''
         self.band = None
         self.hide()
 
@@ -445,8 +587,12 @@ class Previews(QWidget):
                         L.glyph(painter, close, '\ue711', QColor(255, 255, 255), 12)
                     else:
                         L.glyph(painter, close, '\ue711', text, 12)
+                controls = CONTROLS_H if self.media else 0
                 if i < len(self.thumbs) and not self.thumbs[i]:
-                    L.text(painter, box.adjusted(0, TITLE_H, 0, 0), 'No preview', QColor(140, 140, 150), 12)
+                    L.text(painter, box.adjusted(0, TITLE_H, 0, -controls), 'No preview', QColor(140, 140, 150), 12)
+                session = self.media.get(window.hwnd)
+                if session is not None:
+                    self.paint_controls(painter, i, session, text, dark)
         finally:
             L.HALO = halo
         painter.setOpacity(1.0)
@@ -486,6 +632,7 @@ class Previews(QWidget):
     def leaveEvent(self, _):
         self.hover = -1
         self.on_close = False
+        self.on_control = ''
         self.end_peek()
         self.update()
         self.leave_soon()
@@ -494,8 +641,10 @@ class Previews(QWidget):
         pos = event.position()
         index = self.index_at(pos.toPoint())
         on_close = index >= 0 and self.close_box(index).contains(pos)
-        if on_close != self.on_close:
+        control = self.control_at(index, pos)
+        if on_close != self.on_close or control != self.on_control:
             self.on_close = on_close
+            self.on_control = control
             self.update()
         if index != self.hover:
             self.hover = index
@@ -513,7 +662,10 @@ class Previews(QWidget):
 
     def part_at(self, pos) -> tuple[int, str]:
         index = self.index_at(pos.toPoint())
-        return index, ('close' if index >= 0 and self.close_box(index).contains(pos) else 'thumb')
+        if index >= 0 and self.close_box(index).contains(pos):
+            return index, 'close'
+        control = self.control_at(index, pos)
+        return index, ('media:' + control if control else 'thumb')
 
     def mousePressEvent(self, event):
         index, part = self.part_at(event.position())
@@ -530,6 +682,9 @@ class Previews(QWidget):
         if index < 0 or pressed is None or pressed[:3] != (index, part, event.button()):
             return
         window = self.windows[index]
+        if event.button() == Qt.LeftButton and part.startswith('media:'):    # the panel stays, as the taskbar's
+            self.press_control(index, part[len('media:'):])
+            return
         if event.button() == Qt.MiddleButton or (event.button() == Qt.LeftButton and part == 'close'):
             self.close_window(window.hwnd)
         elif event.button() == Qt.LeftButton:

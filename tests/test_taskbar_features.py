@@ -327,6 +327,57 @@ class DockTests(Temp):
             self.assertEqual(peeks[-1], (False, 0))
         dock.hide()
 
+    def test_previews_have_media_buttons_for_a_playing_app(self):
+        """A window playing music (Spotify) gets previous, play/pause and next under its picture, as the
+        taskbar's thumbnail toolbar; a click sends the app its command and the panel stays. Another
+        app's session gives no buttons."""
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from dockline import previews
+        from dockline.media import Session
+        win.app_windows = lambda pid: [win.Window(101, 'Spotify Premium', 7, r'C:\a\Spotify.exe')]
+        dock = self.make()
+        dock.show()
+        tile = self.apps(dock)
+        tile.refresh()
+        panel = previews.Previews(tile)
+        panel.test_sessions = [Session('Chrome', 'Google Chrome', 'A video', 'Channel', True, True, True, True)]
+        panel.show_for(0)
+        plain = panel.height()
+        self.assertEqual(panel.media, {})                                  # not Spotify's: no buttons
+        panel.close_now()
+        panel.test_sessions.append(Session('Spotify.exe', 'Spotify', 'Song', 'Artist', False, True, True, False))
+        panel.show_for(0)
+        self.assertEqual(panel.height(), plain + previews.CONTROLS_H)      # a row deeper for the buttons
+        self.assertEqual(list(panel.media), [101])
+
+        def click(pos):
+            for kind in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+                buttons = Qt.LeftButton if kind != QEvent.MouseButtonRelease else Qt.NoButton
+                event = QMouseEvent(kind, QPointF(pos), QPointF(panel.mapToGlobal(pos.toPoint())), Qt.LeftButton,
+                                    buttons, Qt.NoModifier)
+                {QEvent.MouseMove: panel.mouseMoveEvent, QEvent.MouseButtonPress: panel.mousePressEvent,
+                 QEvent.MouseButtonRelease: panel.mouseReleaseEvent}[kind](event)
+
+        from unittest import mock
+        with mock.patch.object(previews, 'peek', lambda *a, **k: None), \
+                mock.patch.object(win, 'activate', lambda hwnd: self.fail('a media button switched windows')):
+            toggle = panel.control_rect(0, 'toggle').center()
+            click(toggle)
+            self.assertEqual(panel.on_control, 'toggle')
+            panel.grab()                                                   # drawn lit, without errors
+            click(panel.control_rect(0, 'previous').center())
+            click(panel.control_rect(0, 'next').center())                 # Spotify can't skip on: not sent
+        self.assertEqual(panel.sent, [('Spotify.exe', 'toggle'), ('Spotify.exe', 'previous')])
+        self.assertTrue(panel.media[101].playing)                          # shown playing at once
+        self.assertTrue(panel.isVisible())
+        thumb = panel.box(0)
+        self.assertLess(panel.control_rect(0, 'toggle').top(), thumb.bottom())
+        self.assertGreater(panel.control_rect(0, 'toggle').top(), thumb.top() + previews.TITLE_H)
+        panel.close_now()
+        tile.retire()
+        dock.hide()
+
     def test_previews_close_start_that_covers_them(self):
         """Start brought the dock up over a full-screen game and covers the previews: the panel takes
         the front (Start closes as on a click elsewhere), or, if Windows refuses, Esc goes to Start."""
@@ -864,9 +915,11 @@ class DockTests(Temp):
             from dockline.widgets import REGISTRY
             timer = REGISTRY['timer'](dock)
             timer.ends = clock.monotonic() - 1
-            with mock.patch('ctypes.windll.user32.MessageBeep', lambda kind: None):
+            from dockline import alarm
+            with mock.patch.object(alarm, 'play', lambda on: None):
                 timer.tick()
-            self.assertFalse(dock.tucked)                          # the timer's end brought it out
+                self.assertFalse(dock.tucked)                      # the timer's end brought it out
+                alarm.stop(timer)
             tuck()
             dock.full_screen = True
             dock.notice_arrived()
@@ -1061,6 +1114,197 @@ class DockTests(Temp):
         self.assertIsNotNone(part)
         self.assertEqual(part.size(), whole.size())                 # carried over the rows left out
         self.assertIsNone(L.frosted_band(band, QRect(0, 90, 400, 200)))   # nothing left to take
+
+
+class AlarmTests(Temp):
+    """Timers ring until answered: a click quiets them, a confirm starts what comes next."""
+
+    def setUp(self):
+        super().setUp()
+        from dockline import alarm
+        self.alarm = alarm
+        self.sounds = []
+        self.real_play = alarm.play
+        alarm.play = self.sounds.append
+        self.real_windows = win.app_windows
+        win.app_windows = lambda pid: []
+
+    def tearDown(self):
+        for tile in list(self.alarm._ringing):
+            self.alarm.stop(tile)
+        self.alarm.play = self.real_play
+        win.app_windows = self.real_windows
+        super().tearDown()
+
+    def dock(self):
+        from dockline.dock import Dock
+        cfg = Config(None)
+        cfg['widgets'] = ['timer', 'pomodoro', 'stopwatch']
+        return Dock(cfg, testing=True)
+
+    def run_out(self, tile):
+        import time
+        tile.ends = time.monotonic() - 1
+        tile.tick()
+
+    def buttons(self, tile):
+        from PySide6.QtWidgets import QPushButton
+        return {b.text(): b for b in self.alarm._ringing[tile].findChildren(QPushButton)}
+
+    def test_pomodoro_rings_until_heard_then_waits_for_confirm(self):
+        dock = self.dock()
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        pomodoro.toggle()
+        self.run_out(pomodoro)
+        self.assertEqual(self.sounds, [True])                     # ringing, on a loop
+        self.assertEqual(pomodoro.phase, 'Break')
+        self.assertIsNone(pomodoro.ends)                          # the break has not started
+        self.assertTrue(dock.busy())                              # a tucked dock stays out for it
+        pomodoro.tick()
+        self.assertIsNone(pomodoro.ends)
+        pomodoro.click_now(pomodoro.rect().center())              # a click on it: quiet, still waiting
+        self.assertEqual(self.sounds, [True, False])
+        self.assertTrue(self.alarm.ringing(pomodoro))
+        self.assertIsNone(pomodoro.ends)
+        self.assertIsNone(pomodoro.card)                          # its own card did not open over it
+        self.buttons(pomodoro)['Start break'].click()             # confirmed: the break starts
+        self.assertFalse(self.alarm.ringing(pomodoro))
+        self.assertIsNotNone(pomodoro.ends)
+        self.assertAlmostEqual(pomodoro.remaining(), pomodoro.BREAK, delta=2)
+        self.run_out(pomodoro)                                    # and after the break, focus waits the same way
+        self.assertEqual((pomodoro.phase, pomodoro.round, pomodoro.ends), ('Focus', 2, None))
+        self.assertIn('Start focus', self.buttons(pomodoro))
+        self.buttons(pomodoro)['Not yet'].click()                 # not yet: quiet, and focus waits, ready
+        self.assertFalse(self.alarm.ringing(pomodoro))
+        self.assertIsNone(pomodoro.ends)
+        self.assertEqual(self.sounds[-1], False)
+
+    def test_pressing_the_card_quiets_it_without_answering(self):
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        dock = self.dock()
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        pomodoro.toggle()
+        self.run_out(pomodoro)
+        card = self.alarm._ringing[pomodoro]
+        press = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(5, 5), QPointF(5, 5), Qt.LeftButton,
+                            Qt.LeftButton, Qt.NoModifier)
+        card.mousePressEvent(press)
+        self.assertEqual(self.sounds, [True, False])
+        self.assertTrue(self.alarm.ringing(pomodoro))
+        self.assertIsNone(pomodoro.ends)
+
+    def test_skip_and_reset_never_ring(self):
+        dock = self.dock()
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        pomodoro.toggle()
+        pomodoro.skip()
+        self.assertEqual(self.sounds, [])
+        self.assertIsNotNone(pomodoro.ends)                       # skipped while running: runs on
+        self.run_out(pomodoro)
+        pomodoro.reset()                                          # reset while ringing: quiet
+        self.assertFalse(self.alarm.ringing())
+        self.assertEqual(self.sounds, [True, False])
+
+    def test_timer_rings_and_again_restarts_it(self):
+        dock = self.dock()
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        timer.start(3)
+        self.run_out(timer)
+        self.assertTrue(self.alarm.ringing(timer))
+        self.assertIsNone(timer.ends)
+        self.assertEqual(set(self.buttons(timer)), {'Done', 'Again'})
+        self.buttons(timer)['Again'].click()
+        self.assertFalse(self.alarm.ringing(timer))
+        self.assertAlmostEqual(timer.remaining(), 180, delta=2)
+        self.run_out(timer)
+        self.buttons(timer)['Done'].click()
+        self.assertIsNone(timer.ends)
+        self.assertEqual(self.sounds, [True, False, True, False])
+
+    def test_one_sound_while_two_ring(self):
+        dock = self.dock()
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        timer.start(1)
+        pomodoro.toggle()
+        self.run_out(timer)
+        self.run_out(pomodoro)
+        self.assertEqual(self.sounds, [True])
+        self.alarm.hush(timer)
+        self.assertEqual(self.sounds, [True])                     # the Pomodoro is still unheard
+        self.buttons(pomodoro)['Not yet'].click()
+        self.assertEqual(self.sounds, [True, False])
+        self.assertTrue(self.alarm.ringing(timer))                # heard, still waiting for its answer
+
+    def test_timers_keep_time_behind_a_full_screen_game(self):
+        dock = self.dock()
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        timer.start(1)
+        import time
+        timer.ends = time.monotonic() - 1
+        dock.full_screen = True
+        dock.tick()
+        self.assertTrue(self.alarm.ringing(timer))
+
+    def test_taking_the_widget_off_stops_it(self):
+        dock = self.dock()
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        timer.start(1)
+        self.run_out(timer)
+        dock.cfg['widgets'] = ['stopwatch']
+        dock.rebuild()
+        self.assertFalse(self.alarm.ringing())
+        self.assertEqual(self.sounds, [True, False])
+
+    def test_volume_scales_the_ringtone(self):
+        import array
+        import wave
+        source = self.folder / 'tone.wav'
+        with wave.open(str(source), 'wb') as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(8000)
+            writer.writeframes(array.array('h', [20000, -20000, 1000, 0]).tobytes())
+        self.assertEqual(self.alarm.gain(100), 1.0)
+        self.assertAlmostEqual(self.alarm.gain(40), 0.16)
+        quieter = self.alarm.scaled(str(source), 40, str(self.folder / 'sounds'))
+        with wave.open(quieter, 'rb') as reader:
+            self.assertEqual(list(array.array('h', reader.readframes(4))), [3200, -3200, 160, 0])
+        self.assertEqual(self.alarm.scaled(str(source), 40, str(self.folder / 'sounds')), quieter)
+        other = self.alarm.scaled(str(source), 70, str(self.folder / 'sounds'))
+        self.assertEqual(os.listdir(self.folder / 'sounds'), [os.path.basename(other)])   # one kept
+        broken = self.folder / 'broken.wav'
+        broken.write_bytes(b'not a wave')
+        self.assertEqual(self.alarm.scaled(str(broken), 40, str(self.folder / 'sounds')), str(broken))
+
+    def test_ringing_takes_the_volume_setting(self):
+        dock = self.dock()
+        self.assertEqual(dock.cfg['alarm_volume'], 40)                # softer by default
+        dock.cfg['alarm_volume'] = 25
+        timer = next(t for t in dock.tiles if t.ID == 'timer')
+        timer.start(1)
+        self.run_out(timer)
+        self.assertEqual(self.alarm.VOLUME, 25)
+        self.alarm.set_volume(60)                                     # Settings' slider while it rings
+        self.assertEqual(self.sounds, [True, True])
+        self.alarm.hush(timer)
+        self.alarm.set_volume(30)
+        self.assertEqual(self.sounds, [True, True, False])
+
+    def test_settings_has_the_alarm_volume(self):
+        from dockline.settings_window import SettingsWindow
+        dock = self.dock()
+        settings = SettingsWindow(dock)
+        try:
+            settings.alarm_volume.setValue(55)
+            self.assertEqual(dock.cfg['alarm_volume'], 55)
+            self.assertEqual(self.alarm.VOLUME, 55)
+        finally:
+            settings.close()
+
+    def test_windows_has_a_ringtone(self):
+        self.assertTrue(self.alarm.ringtone(), 'no Alarm01.wav or Ring01.wav in Windows\\Media')
 
 
 class DisplayTests(unittest.TestCase):
@@ -1517,6 +1761,24 @@ class WindowsTests(unittest.TestCase):
         self.assertTrue(win.covers_display(bare, False, (-1920, 719, 0, 1919), (-1920, 719, 0, 1919),
                                            (-1920, 719, 0, 1854)), 'on the second display')
         self.assertFalse(win.covers_display(bare, False, (0, 0, 800, 600), whole, docked), 'a small pop-up')
+        self.assertTrue(win.covers_display(bare, False, (0, 0, 1920, 1079), whole, docked),
+                        'VALORANT windowed full screen while another display has the focus')
+        self.assertFalse(win.covers_display(bare, False, (0, 0, 1920, 1000), whole, docked), 'well short')
+
+    def test_search_is_not_a_full_screen_app(self):
+        # Windows 11 26300 draws Search in ShellHost's display-sized window with no title bar: the bar
+        # slid away while Search was open (2026-12-03). By its class, or by its program for the next one.
+        from unittest import mock
+        info = win._MonitorInfo()
+        for cls, program in (('ShellUXFrameWindowClass', r'C:\Windows\System32\ShellHost.exe'),
+                             ('Windows.UI.Some.NewFrame', r'C:\Windows\SystemApps\X\SearchHost.exe')):
+            with mock.patch.object(win, 'front_on_display', return_value=(7, info)), \
+                    mock.patch.object(win, '_class_name', return_value=cls), \
+                    mock.patch.object(win, 'window_pid', return_value=1234), \
+                    mock.patch.object(win, 'process_path', return_value=program):
+                self.assertFalse(win.full_screen_in_front(1), cls)
+        self.assertFalse(win.shell_program(r'C:\Program Files\Some Game\game.exe'))
+        self.assertTrue(win.shell_program(r'C:\Windows\System32\ShellHost.exe'))
 
 
 class NoticesTests(Temp):
@@ -3244,6 +3506,77 @@ class AppIconTests(Temp):
         self.assertTrue(widgets.small_only(icon(256, 48)))          # a 48 in the corner of a 256
         self.assertFalse(widgets.small_only(icon(256, 220)))        # a real large icon
 
+    def test_relaunch_commands_and_icon_resources_are_read(self):
+        self.assertEqual(win.split_command(r'C:\Program Files\Git\git-bash.exe'),
+                         (r'C:\Program Files\Git\git-bash.exe', ''))           # unquoted, as mintty writes it
+        self.assertEqual(win.split_command(r'"C:\a b\app.exe" --profile 2'), (r'C:\a b\app.exe', '--profile 2'))
+        self.assertEqual(win.split_command(r'C:\Over wolf\launcher.exe -launchapp x'),
+                         (r'C:\Over wolf\launcher.exe', '-launchapp x'))
+        self.assertEqual(win.icon_resource(r'C:\Program Files\Git\git-bash.exe'),
+                         (r'C:\Program Files\Git\git-bash.exe', 0))
+        self.assertEqual(win.icon_resource(r'"C:\x\shell32.dll",-27'), (r'C:\x\shell32.dll', -27))
+        self.assertEqual(win.icon_resource(r'C:\x\app.ico,3'), (r'C:\x\app.ico', 3))
+        self.assertEqual(win.indirect_text('Git Bash'), 'Git Bash')
+        self.assertTrue(win.indirect_text("@shell32.dll,-21769"))   # a resource name is looked up (Desktop)
+        self.assertIsNone(win.window_relaunch(0))                    # no such window
+
+    def git_bash(self, pinned=()):
+        """Git Bash as it runs: mintty.exe's windows, naming git-bash.exe (here stood in by explorer.exe
+        and notepad.exe, programs every PC has) as what starts them, with its icon and name."""
+        system = os.environ.get('SystemRoot', r'C:\Windows')
+        mintty, launcher = os.path.join(system, 'notepad.exe'), os.path.join(system, 'explorer.exe')
+        windows = [win.Window(801, 'ubuntu@host: ~', 30, mintty), win.Window(802, 'MINGW64:/c', 31, mintty)]
+        relaunch = win.Relaunch(launcher, '', launcher, 0, 'Git Bash')
+        self.patched(app_windows=lambda pid: windows, window_app_ids=lambda found: {w.hwnd: '' for w in found},
+                     window_relaunches=lambda found: {w.hwnd: relaunch for w in found},
+                     taskbar_settings=lambda: (True, 0))
+        dock = self.make()
+        dock.cfg['pinned'] = list(pinned)
+        tile = self.apps(dock)
+        tile.refresh()
+        return dock, tile, launcher
+
+    def test_a_window_naming_its_launcher_shows_as_that_app(self):
+        dock, tile, launcher = self.git_bash()
+        self.assertEqual(len(tile.groups), 1)
+        group = tile.groups[0]
+        self.assertEqual(group.path, launcher)                             # starts, pins and opens as git-bash.exe
+        self.assertEqual([w.hwnd for w in group.windows], [801, 802])
+        self.assertEqual(group.icon, (launcher, 0))
+        self.assertEqual(tile.app_name(group), 'Git Bash')
+        self.patched(app_id_of=lambda window: ('GitForWindows.Bash', False), app_id_image=lambda app_id, size: None,
+                     window_icon=lambda hwnd: 0)
+        pixmap = tile.icon_for(group)
+        expected = tile.file_pixmap(launcher, 0, round(dock.tile_height * __import__('dockline.motion').motion.MAGNIFY
+                                                         * tile.ICON), tile.devicePixelRatioF())
+        self.assertEqual(pixmap.toImage(), expected.toImage())           # the launcher's icon, not the window program's
+        dock.deleteLater()
+
+    def test_a_window_naming_its_launcher_joins_the_launchers_pin(self):
+        system = os.environ.get('SystemRoot', r'C:\Windows')
+        dock, tile, launcher = self.git_bash(pinned=[os.path.join(system, 'explorer.exe')])
+        self.assertEqual(len(tile.groups), 1)
+        self.assertTrue(tile.groups[0].pinned)
+        self.assertEqual([w.hwnd for w in tile.groups[0].windows], [801, 802])
+        dock.deleteLater()
+
+    def test_a_relaunch_with_arguments_keeps_its_own_tile(self):
+        system = os.environ.get('SystemRoot', r'C:\Windows')
+        mintty, launcher = os.path.join(system, 'notepad.exe'), os.path.join(system, 'explorer.exe')
+        windows = [win.Window(811, 'Tracker', 30, mintty)]
+        relaunch = win.Relaunch(launcher, '-launchapp tracker', launcher, 0, 'Tracker')
+        self.patched(app_windows=lambda pid: windows, window_app_ids=lambda found: {w.hwnd: '' for w in found},
+                     window_relaunches=lambda found: {w.hwnd: relaunch for w in found},
+                     taskbar_settings=lambda: (True, 0))
+        dock = self.make()
+        tile = self.apps(dock)
+        tile.refresh()
+        group = tile.groups[0]
+        self.assertEqual(group.path, mintty)              # opening the launcher bare would not start this app
+        self.assertEqual(group.icon, (launcher, 0))       # but it still shows the app's own icon and name
+        self.assertEqual(tile.app_name(group), 'Tracker')
+        dock.deleteLater()
+
     def test_placeholder_program_icon_gives_way_to_the_windows_own(self):
         import ctypes
         from dockline import widgets
@@ -3521,6 +3854,40 @@ class MediaAndAppLinksTests(Temp):
             self.assertIsInstance(win.full_screen_in_front(os.getpid(), device), bool)
             if hwnd:
                 self.assertIsNotNone(info, 'a front window comes with its display')
+
+    def test_desktop_in_focus_on_another_display_keeps_full_screen_hidden(self):
+        """A click on the other display's desktop: the desktop spans every display and Windows puts it
+        on the biggest, so it became the game's display's front window and the bar came up over the
+        game (2026-12-02). Every display is tried: a full-screen window there, the desktop in focus."""
+        import subprocess
+        from unittest import mock
+        desktop = win.user32.FindWindowW('Progman', None)
+        self.assertTrue(desktop, 'the desktop window')
+        cover = ('import ctypes,sys,time\n'
+                 'from ctypes import wintypes\n'
+                 'u=ctypes.windll.user32\n'
+                 'u.CreateWindowExW.restype=wintypes.HWND\n'
+                 'u.CreateWindowExW.argtypes=[wintypes.DWORD,wintypes.LPCWSTR,wintypes.LPCWSTR,wintypes.DWORD,'
+                 'ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.HWND,wintypes.HMENU,wintypes.HINSTANCE,wintypes.LPVOID]\n'
+                 'l,t,r,b=map(int,sys.argv[1:5])\n'
+                 'h=u.CreateWindowExW(8,"STATIC","cover",0x90000000,l,t,r-l,b-t,None,None,None,None)\n'
+                 'print(h,flush=True)\n'
+                 'time.sleep(30)\n')
+        for device, (whole, _work) in win.monitors().items():
+            with self.subTest(device=device):
+                child = subprocess.Popen([sys.executable, '-c', cover, *map(str, whole)], stdout=subprocess.PIPE,
+                                         creationflags=0x08000000)
+                try:
+                    hwnd = int(child.stdout.readline())
+                    self.assertTrue(hwnd)
+                    with mock.patch.object(win.user32, 'GetForegroundWindow', lambda: desktop):
+                        front, _info = win.front_on_display(os.getpid(), device)
+                        self.assertEqual(front, hwnd, 'the full-screen window is in front, not the desktop')
+                        self.assertTrue(win.full_screen_in_front(os.getpid(), device))
+                finally:
+                    child.kill()
+                    child.wait()
+                    child.stdout.close()
 
 
 class DesktopGlassTests(unittest.TestCase):

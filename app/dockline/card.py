@@ -25,9 +25,11 @@ class Card(QWidget):
     closed_at = 0.0
     closed_for = None
     closing: list = []      # closed cards, kept from Python until Qt has deleted them (see closeEvent)
+    FLAGS = Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
+    TAKES_FOCUS = True      # a ringing timer's card (alarm.AlarmCard) leaves the keyboard where it is
 
     def __init__(self, tile, content: QWidget, width: int = 300, pad: int = PAD):
-        super().__init__(None, Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        super().__init__(None, self.FLAGS)
         self.tile = tile
         self.look = tile.look                  # the card's own on the Glass bar (Tile.click_now, Dock.card_look)
         self.backdrop = None                   # the Glass style: the screen behind, blurred (look.frosted_behind)
@@ -118,8 +120,9 @@ class Card(QWidget):
         dock.clear_shell_before(self.geometry())         # Start or Search over it: closed first
         dock.rest_icons()                                # the magnified icons, back under the card
         self.show()
-        self.activateWindow()
-        win.activate(int(self.winId()))
+        if self.TAKES_FOCUS:
+            self.activateWindow()
+            win.activate(int(self.winId()))
         if motion.on():
             self.grow()
 
@@ -199,8 +202,6 @@ class Card(QWidget):
         if self.isVisible() and motion.on() and not self.tile.dock.testing:
             picture = self.grab() if self.picture is None else self.picture
             motion.Ghost(picture, self.geometry(), self.origin(), self.toward()).start()
-        Card.closed_at = time.monotonic()
-        Card.closed_for = self.tile
         # Deleted by Qt, from its event loop, and held here until then. With WA_DeleteOnClose and only
         # the tile's reference, Python freed the card itself the moment that reference went - which,
         # when a screenshot's overlay took the keyboard, was in the middle of Qt telling the card's
@@ -208,8 +209,14 @@ class Card(QWidget):
         Card.release_closed()
         Card.closing.append(self)
         QTimer.singleShot(0, self.deleteLater)
-        self.tile.card_closed()
+        self.let_go()
         super().closeEvent(event)
+
+    def let_go(self) -> None:
+        """The tile hears its card closed; the click that closed it does not open it again."""
+        Card.closed_at = time.monotonic()
+        Card.closed_for = self.tile
+        self.tile.card_closed()
 
     @staticmethod
     def release_closed() -> None:

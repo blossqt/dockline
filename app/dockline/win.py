@@ -186,6 +186,10 @@ def taskbar_visible() -> bool:
 
 START_CLASSES = {'Windows.UI.Core.CoreWindow', 'XamlExplorerHostIslandWindow', 'Shell_TrayWnd',
                  'Shell_SecondaryTrayWnd', 'NotifyIconOverflowWindow', 'TopLevelWindowForOverflowXamlIsland'}
+# ShellHost's window, the size of the whole display and without a title bar, that newer Windows 11
+# builds (26300) draw Search and the flyouts in. Taken for a full-screen game, it slid the bar away
+# while Search was open (2026-12-03). Not in START_CLASSES: the hidden Windows taskbar stays hidden.
+SHELL_FRAME_CLASSES = {'ShellUXFrameWindowClass'}
 
 
 def shell_in_front() -> bool:
@@ -228,12 +232,17 @@ def shell_covering(rect) -> int:
     return front if overlaps else 0
 
 
+def shell_program(path: str) -> bool:
+    """The program at path draws Start, Search or the notification and quick settings panels."""
+    return os.path.basename(path or '').lower() in SHELL_HOSTS
+
+
 def shell_panel(hwnd) -> int:
     """hwnd is Start, Search or another of Windows' own panels (not the taskbar): hwnd, else 0."""
     if not hwnd:
         return 0
     program = os.path.basename(process_path(window_pid(hwnd))).lower()
-    if program in SHELL_HOSTS or (program == 'explorer.exe' and _class_name(hwnd) in IMMERSIVE_CLASSES):
+    if shell_program(program) or (program == 'explorer.exe' and _class_name(hwnd) in IMMERSIVE_CLASSES):
         return hwnd
     return 0
 
@@ -284,6 +293,8 @@ class Group:
     pinned: bool = False
     app_id: str = ''          # set when the program's windows belong to several apps (Overwolf's): this one's
     web: bool = False         # a browser's web app (Homework Hub in Edge): its windows share the browser's process
+    icon: tuple[str, int] = ('', 0)   # the icon its windows name for the taskbar (Git Bash's), if any
+    name: str = ''            # the name its windows give for the taskbar ("Git Bash"), if any
 
 
 def window_title(hwnd) -> str:
@@ -481,6 +492,9 @@ class _BITMAPINFOHEADER(ctypes.Structure):
 _IID_IPropertyStore = _GUID.of('886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99')
 _IID_IShellItemImageFactory = _GUID.of('BCC18B79-BA16-442F-80C4-8A59C30C463B')
 _PKEY_AppUserModel_ID = _PROPERTYKEY(_GUID.of('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), 5)
+_PKEY_RelaunchCommand = _PROPERTYKEY(_GUID.of('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), 2)
+_PKEY_RelaunchIconResource = _PROPERTYKEY(_GUID.of('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), 3)
+_PKEY_RelaunchDisplayNameResource = _PROPERTYKEY(_GUID.of('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), 4)
 _VT_LPWSTR = 31
 
 
@@ -529,21 +543,127 @@ def package_app_id(pid: int) -> str:
 
 def window_app_id(hwnd) -> str:
     """The AppUserModelID a window gives itself (as the taskbar groups by), or ''."""
+    return window_strings(hwnd, (_PKEY_AppUserModel_ID,))[0]
+
+
+def window_strings(hwnd, keys) -> list[str]:
+    """Text properties a window gives itself for the taskbar ('' for each it does not give)."""
+    found = [''] * len(keys)
     _ole32.CoInitializeEx(None, 0x2)          # already so on Qt's thread, which is fine
     store = ctypes.c_void_p()
     if shell32.SHGetPropertyStoreForWindow(hwnd, ctypes.byref(_IID_IPropertyStore), ctypes.byref(store)) < 0:
-        return ''
+        return found
     try:
-        value = _PROPVARIANT()
-        if _com(store, 5, ctypes.byref(_PKEY_AppUserModel_ID), ctypes.byref(value),
-                argtypes=(ctypes.c_void_p, ctypes.c_void_p)) < 0:                   # IPropertyStore::GetValue
-            return ''
-        try:
-            return ctypes.wstring_at(value.pointer) if value.vt == _VT_LPWSTR and value.pointer else ''
-        finally:
-            _ole32.PropVariantClear(ctypes.byref(value))
+        for index, key in enumerate(keys):
+            value = _PROPVARIANT()
+            if _com(store, 5, ctypes.byref(key), ctypes.byref(value),
+                    argtypes=(ctypes.c_void_p, ctypes.c_void_p)) < 0:               # IPropertyStore::GetValue
+                continue
+            try:
+                if value.vt == _VT_LPWSTR and value.pointer:
+                    found[index] = ctypes.wstring_at(value.pointer)
+            finally:
+                _ole32.PropVariantClear(ctypes.byref(value))
+        return found
     finally:
         _com_release(store)
+
+
+@dataclass(frozen=True)
+class Relaunch:
+    """What a window tells the taskbar starts it, when that is not its own program: Git Bash's
+    window is mintty.exe's, but names git-bash.exe, its icon and "Git Bash". The taskbar shows
+    such a window as that app, not as the program that drew it."""
+    program: str
+    arguments: str = ''
+    icon: str = ''
+    icon_index: int = 0
+    name: str = ''
+
+
+def split_command(command: str) -> tuple[str, str]:
+    """A command line's program and the rest. An unquoted program may have spaces in its path
+    (mintty gives C:\\Program Files\\Git\\git-bash.exe so): the first .exe ends it."""
+    command = os.path.expandvars(command.strip())
+    if command.startswith('"'):
+        end = command.find('"', 1)
+        if end < 0:
+            return command[1:].strip(), ''
+        return command[1:end].strip(), command[end + 1:].strip()
+    lower = command.lower()
+    end = lower.find('.exe')
+    if end >= 0 and (end + 4 == len(command) or command[end + 4].isspace()):
+        return command[:end + 4], command[end + 4:].strip()
+    program, _, rest = command.partition(' ')
+    return program, rest.strip()
+
+
+def icon_resource(text: str) -> tuple[str, int]:
+    """An icon resource as the shell writes one: "path,index" (a negative index is a resource id),
+    or a plain path (its first icon)."""
+    text = os.path.expandvars(text.strip())
+    path, comma, number = text.rpartition(',')
+    if comma and number.strip().lstrip('-').isdigit():
+        return path.strip().strip('"'), int(number)
+    return text.strip('"'), 0
+
+
+_shlwapi = ctypes.WinDLL('shlwapi')          # SHLoadIndirectString lives here, not in shell32
+_shlwapi.SHLoadIndirectString.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.UINT, ctypes.c_void_p]
+_shlwapi.SHLoadIndirectString.restype = ctypes.c_long
+
+
+def indirect_text(text: str) -> str:
+    """A name as the shell shows it: "@file,-id" resource strings looked up, others as they are."""
+    if not text.startswith('@'):
+        return text
+    buffer = ctypes.create_unicode_buffer(512)
+    if _shlwapi.SHLoadIndirectString(text, buffer, 512, None) == 0:
+        return buffer.value
+    return ''
+
+
+def window_relaunch(hwnd, own_path: str = '') -> Relaunch | None:
+    """The app a window says it belongs to, when it names one other than its own program
+    (own_path). The taskbar heeds these only on a window that also gives its own AppUserModelID."""
+    app_id, command, icon, name = window_strings(hwnd, (_PKEY_AppUserModel_ID, _PKEY_RelaunchCommand,
+                                                        _PKEY_RelaunchIconResource,
+                                                        _PKEY_RelaunchDisplayNameResource))
+    if not app_id or not command:
+        return None
+    program, arguments = split_command(command)
+    if not program.lower().endswith('.exe') or not os.path.isfile(program):
+        return None
+    icon_path, icon_index = icon_resource(icon) if icon else ('', 0)
+    if icon_path and not os.path.isfile(icon_path):
+        icon_path, icon_index = '', 0
+    found = Relaunch(program, arguments, icon_path, icon_index, indirect_text(name.strip()))
+    if os.path.normcase(program) == os.path.normcase(own_path):
+        return None                            # its own program (a browser profile's window): shown as before
+    return found
+
+
+_relaunches: dict[int, tuple[float, Relaunch | None]] = {}
+
+
+def window_relaunches(windows: list['Window']) -> dict[int, Relaunch]:
+    """Each window's Relaunch, for those that give one. Kept per window while it is open; a window
+    that gives none yet is asked again a little later (a program may set them just after showing it)."""
+    alive = {w.hwnd for w in windows}
+    for hwnd in [h for h in _relaunches if h not in alive]:
+        del _relaunches[hwnd]
+    now = time.monotonic()
+    found: dict[int, Relaunch] = {}
+    for window in windows:
+        known = _relaunches.get(window.hwnd)
+        if known is None or (known[1] is None and now - known[0] > 5.0):
+            try:
+                known = _relaunches[window.hwnd] = (now, window_relaunch(window.hwnd, window.path))
+            except OSError:
+                known = _relaunches[window.hwnd] = (now, None)
+        if known[1] is not None:
+            found[window.hwnd] = known[1]
+    return found
 
 
 shell32.SHGetPropertyStoreFromParsingName.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_int,
@@ -1131,7 +1251,10 @@ def front_on_display(own_pid: int, device: str | None):
     frame counter), tool windows, owned pop-ups and minimised or hidden windows don't count; the
     desktop, Start and the dock's own windows are not full screen. (hwnd, info), or (0, None)."""
     hwnd = user32.GetForegroundWindow()
-    if hwnd:
+    # The desktop spans every display, and Windows puts it on the biggest one: a click on the other
+    # display's desktop made it the "front" window of the game's display, and the bar came up over
+    # the game (2026-12-02). With the desktop in focus, the z-order says what is in front.
+    if hwnd and _class_name(hwnd) not in DESKTOP_CLASSES:
         info = _on_display(hwnd, device)
         if info is not None:
             return hwnd, info
@@ -1143,7 +1266,7 @@ def front_on_display(own_pid: int, device: str | None):
         ex = user32.GetWindowLongPtrW(candidate, GWL_EXSTYLE)
         if ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) or user32.GetWindow(candidate, GW_OWNER):
             return True
-        if _class_name(candidate) in OVERLAY_CLASSES or window_pid(candidate) == own_pid:
+        if _class_name(candidate) in OVERLAY_CLASSES | DESKTOP_CLASSES or window_pid(candidate) == own_pid:
             return True
         cloaked = wintypes.DWORD()
         dwmapi.DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
@@ -1167,8 +1290,10 @@ def full_screen_in_front(own_pid: int, device: str | None = None) -> bool:
     if not hwnd or info is None:
         return False
     cls = _class_name(hwnd)
-    if cls in DESKTOP_CLASSES or cls in START_CLASSES or window_pid(hwnd) == own_pid:
+    if cls in DESKTOP_CLASSES | START_CLASSES | SHELL_FRAME_CLASSES or window_pid(hwnd) == own_pid:
         return False
+    if shell_program(process_path(window_pid(hwnd))):
+        return False                     # Windows' own Start, Search or a flyout, whatever its window's class
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     box = lambda r: (r.left, r.top, r.right, r.bottom)
@@ -1188,7 +1313,15 @@ def covers_display(style: int, zoomed: bool, rect, whole, work) -> bool:
                                          # window stops above it, so one covering the screen is full screen:
                                          # a browser maximised, then put full screen for a video, stays
                                          # "maximised", and the docked bar stayed over the video (0.5.52).
-    return rect[0] <= whole[0] and rect[1] <= whole[1] and rect[2] >= whole[2] and rect[3] >= whole[3]
+    # A pixel or two short counts: VALORANT in windowed full screen shrinks to 1920x1079 while another
+    # display has the focus (Unreal does it so Windows doesn't take it for a real full-screen app), and
+    # the bar came up over the game (2026-12-02).
+    slack = FULL_SLACK
+    return rect[0] <= whole[0] + slack and rect[1] <= whole[1] + slack and rect[2] >= whole[2] - slack \
+        and rect[3] >= whole[3] - slack
+
+
+FULL_SLACK = 2   # px a full-screen window may fall short of each edge of its display
 
 
 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -1315,15 +1448,18 @@ def _short(value: str) -> str:
     return name.split('!')[0].split('_')[0].split('.')[0]
 
 
-def pick_media_window(app_id: str, title: str, windows: list, id_of=lambda w: '') -> int:
+def pick_media_window(app_id: str, title: str, windows: list, id_of=lambda w: '', strict: bool = False) -> int:
     """The window playing a media session: one of its app's (by AppUserModelID, else by program
     name, as Windows names a desktop app's session 'Spotify.exe' and a browser's 'MSEdge' or
     'Chrome'), the one whose title holds what plays if there is one (the browser tab in front);
-    else any window whose title holds it. 0 if none. windows are win.Window, front first."""
+    else any window whose title holds it (not when strict: then only its app's). 0 if none.
+    windows are win.Window, front first."""
     wanted, short, song = (app_id or '').lower(), _short(app_id), (title or '').strip().lower()
     mine = [w for w in windows if wanted and id_of(w).lower() == wanted]
     if not mine and short:
         mine = [w for w in windows if _short(w.path) == short or (len(short) >= 4 and short in _short(w.path))]
+    if strict and not mine:
+        return 0
     named = [w for w in (mine or windows) if song and song in w.title.lower()]
     if named:
         return named[0].hwnd

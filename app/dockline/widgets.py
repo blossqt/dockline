@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor, QFontMetricsF, QIcon, QImage, QPainter, QPen, 
 from PySide6.QtWidgets import (QButtonGroup, QFileIconProvider, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
                                QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
-from . import ai, audio, badges, motion, shortcuts, sysinfo, veil, weather, win
+from . import ai, alarm, audio, badges, motion, shortcuts, sysinfo, veil, weather, win
 from . import look as L
 from . import suitetheme as _theme
 from .card import Card
@@ -52,6 +52,23 @@ def _label(value: str, name: str = '') -> QLabel:
         label.setObjectName(name)
     label.setWordWrap(True)
     return label
+
+
+def _span(seconds: float) -> str:
+    """A timer's length in words: '5 min', '1 hour', '1 h 30 min'."""
+    minutes = max(1, round(seconds / 60))
+    hours, rest = divmod(minutes, 60)
+    if not hours:
+        return f'{minutes} min'
+    return f'{hours} h {rest} min' if rest else (f'{hours} hour' if hours == 1 else f'{hours} hours')
+
+
+def _blink(tile, painter, rect: QRectF, look) -> None:
+    """A ringing timer's tile flashes, a second on and a second off, until its ringing is clicked quiet (alarm)."""
+    if alarm.sounding(tile) and int(time.monotonic()) % 2 == 0:     # ticked once a second
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(L.chip(look))
+        painter.drawRoundedRect(rect, 10, 10)
 
 
 def _clock(seconds: float, tenths: bool = False) -> str:
@@ -92,6 +109,7 @@ class Tile(QWidget):
     MIN_WIDTH = 1.2      # narrowest a resizable widget can be dragged
     MAX_WIDTH = 10.0     # widest a resizable widget can be dragged
     PLAIN = False        # no tile background (the apps strip)
+    KEEPS_TIME = False   # ticks on behind a full-screen game too: its time can run out there (alarm)
     STRETCH = False      # takes the dock's spare width
 
     def __init__(self, dock):
@@ -210,6 +228,9 @@ class Tile(QWidget):
     def click_now(self, pos) -> None:
         """A click: what it opens is built in the look its card takes over what is behind it
         (Dock.card_look), the card and everything in it alike."""
+        if alarm.ringing(self):                  # ringing: a click quiets it; its card waits for the answer
+            alarm.clicked(self)
+            return
         self._card_look = self.dock.card_look(self)
         try:
             self.click(pos)
@@ -821,6 +842,8 @@ class AppsTile(Tile):
         shortcut (its program is the browser)."""
         if group.web and not group.path.lower().endswith('.lnk') and group.windows:
             return group.windows[0].title or 'App'
+        if group.name and not group.path.lower().endswith('.lnk'):
+            return group.name                     # the name its windows give ("Git Bash", not mintty)
         return os.path.splitext(os.path.basename(group.path))[0] or 'App'
 
     def tick(self):
@@ -841,11 +864,16 @@ class AppsTile(Tile):
             elif program and program != path.lower():
                 program_pins.setdefault(program, path.lower())
         apps = self.app_ids_apart(windows)
+        try:
+            launchers = win.window_relaunches(windows)
+        except OSError:
+            launchers = {}
         for window in windows:
             key = (window.path or f'window:{window.hwnd}').lower()
             app_id = apps.get(window.hwnd, '')
             web = shortcuts.web_app_id(app_id)
             path = window.path
+            relaunch = launchers.get(window.hwnd)
             if web:                               # a web app (Homework Hub in Edge): never the browser's tile
                 pin = next((p for p in web_pins if shortcuts.web_app_matches(p, app_id)), '')
                 server = '' if pin else win.web_app_server(window, app_id)   # the program serving its page
@@ -859,12 +887,23 @@ class AppsTile(Tile):
                     key = f'{key}|{app_id.lower()}'
             elif app_id:                          # one of several apps in one program: a tile of its own
                 key = f'{key}|{app_id.lower()}'
+            elif relaunch is not None and not relaunch.arguments:
+                # a window that names the program starting it (Git Bash's mintty names git-bash.exe):
+                # shown as that app, on its pin if there is one, as the taskbar does
+                path = relaunch.program
+                key = path.lower()
+                if key not in groups:
+                    key = program_pins.get(key, key)
             elif key not in groups:
                 key = program_pins.get(key, key)
             group = groups.get(key)
             if group is None:
                 group = groups[key] = win.Group(path, app_id=app_id)
             group.web = group.web or web
+            if relaunch is not None and not group.windows:
+                if relaunch.icon and not group.icon[0]:
+                    group.icon = (relaunch.icon, relaunch.icon_index)
+                group.name = group.name or relaunch.name
             group.windows.append(window)
         # the order the person arranged, then pinned apps, then newly opened ones at the end
         keys = [key for key in self.order if key in groups]
@@ -956,6 +995,12 @@ class AppsTile(Tile):
         path = group.path
         if pixmap is None and path.lower().endswith('.lnk'):
             pixmap, path = self.shortcut_icon(path, size, ratio)
+        if pixmap is None and group.icon[0]:
+            # the icon its windows name for the taskbar: Git Bash's mintty names git-bash.exe's; the
+            # shell's cached icon for mintty.exe was Snipping Tool's on H's PC (2026-12-06)
+            found = self.file_pixmap(group.icon[0], group.icon[1], size, ratio)
+            if found is not None and found.width() >= pixels * 0.5:
+                pixmap = found
         if pixmap is None and web and group.windows and path.lower().endswith('.exe') \
                 and path.lower() != group.windows[0].path.lower() and win.has_own_icon(path):
             pixmap = self.file_pixmap(path, 0, size, ratio)      # the program serving it (HomeworkHub.exe)
@@ -1439,7 +1484,14 @@ class AppsTile(Tile):
         super().leaveEvent(event)
 
     def update(self):
-        super().update()
+        try:
+            super().update()
+        except RuntimeError:                     # its Qt side went without retire(): the badge hub's
+            try:                                 # signal still called it (error.log, 934 times by 2026-12-02)
+                badges.hub().changed.disconnect(self.update)
+            except (RuntimeError, TypeError):
+                pass
+            return
         layer = getattr(self, '_magnifier', None)
         if layer is not None and layer.isVisible():
             layer.update()
@@ -2900,12 +2952,12 @@ class TimerTile(Tile):
     ABOUT = 'A countdown timer.'
     WIDTH = 2.15
     PRESETS = (1, 3, 5, 10, 15, 25, 45, 60)
+    KEEPS_TIME = True
 
     def setup(self):
         self.length = 5 * 60
         self.ends: float | None = None
         self.left = float(self.length)
-        self.finished_at: float | None = None
         self.big = None
 
     def remaining(self) -> float:
@@ -2915,11 +2967,8 @@ class TimerTile(Tile):
         if self.ends and self.remaining() <= 0:
             self.ends = None
             self.left = float(self.length)
-            self.finished_at = time.monotonic()
-            ctypes.windll.user32.MessageBeep(0x40)
-            self.dock.alert()
-        if self.finished_at and time.monotonic() - self.finished_at > 10:
-            self.finished_at = None
+            alarm.ring(self, "Time's up", f'Your {_span(self.length)} timer has finished.',
+                       [alarm.Answer('Done', None, True), alarm.Answer('Again', self.start)])
         if self.big is not None:
             try:
                 self.big.setText(_clock(self.remaining()))
@@ -2928,13 +2977,10 @@ class TimerTile(Tile):
         self.update()
 
     def paint(self, painter, rect, look):
-        if self.finished_at and int(time.monotonic() * 2) % 2 == 0:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(L.chip(look))
-            painter.drawRoundedRect(rect, 10, 10)
+        _blink(self, painter, rect, look)
         running = self.ends is not None
         main = _clock(self.remaining()) if running or self.left < self.length else 'Timer'
-        sub = 'Done' if self.finished_at else ('Running' if running else ('Paused' if self.left < self.length
+        sub = "Time's up" if alarm.ringing(self) else ('Running' if running else ('Paused' if self.left < self.length
                                                                           else _clock(self.length)))
         self.icon_and_lines(painter, rect, 'timer', main, sub)
 
@@ -2942,8 +2988,8 @@ class TimerTile(Tile):
         if minutes:
             self.length = minutes * 60
             self.left = float(self.length)
+        alarm.stop(self)
         self.ends = time.monotonic() + self.left
-        self.finished_at = None
         self.tick()
 
     def pause(self):
@@ -2953,13 +2999,15 @@ class TimerTile(Tile):
         self.tick()
 
     def reset(self):
+        alarm.stop(self)
         self.ends = None
         self.left = float(self.length)
         self.tick()
 
+    def retire(self):
+        alarm.stop(self)
+
     def click(self, pos):
-        if self.finished_at:
-            self.finished_at = None
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -3098,6 +3146,7 @@ class PomodoroTile(Tile):
     ABOUT = 'Focus rounds of 25 minutes with breaks between them.'
     WIDTH = 2.5
     FOCUS, BREAK, LONG = 25 * 60, 5 * 60, 15 * 60
+    KEEPS_TIME = True
 
     def setup(self):
         self.phase = 'Focus'
@@ -3112,6 +3161,9 @@ class PomodoroTile(Tile):
         return max(0.0, self.ends - time.monotonic()) if self.ends else self.left
 
     def next_phase(self, sound: bool = True):
+        """On to the next phase. Skipped to, it carries on as the last one was (running or paused).
+        Run out to (sound), it waits, ready, ringing until it is answered: started only when asked."""
+        ended = self.phase
         if self.phase == 'Focus':
             self.phase = 'Long break' if self.round % 4 == 0 else 'Break'
             self.length = self.LONG if self.round % 4 == 0 else self.BREAK
@@ -3120,11 +3172,24 @@ class PomodoroTile(Tile):
             self.round = self.round % 4 + 1
             self.length = self.FOCUS
         self.left = float(self.length)
-        running = self.ends is not None
+        running = self.ends is not None and not sound
         self.ends = time.monotonic() + self.left if running else None
         if sound:
-            ctypes.windll.user32.MessageBeep(0x40)
-            self.dock.alert()
+            if ended == 'Focus':
+                title = 'Focus done'
+                line = f'Round {self.round} of 4 is over. Next: a {_span(self.length)} {self.phase.lower()}.'
+            else:
+                title = 'Break over'
+                line = f'Next: round {self.round} of 4, {_span(self.length)} of focus.'
+            alarm.ring(self, title, line, [alarm.Answer(f'Start {self.phase.lower()}', self.begin, True),
+                                           alarm.Answer('Not yet')])
+
+    def begin(self):
+        """The phase waiting, started."""
+        alarm.stop(self)
+        if not self.ends:
+            self.ends = time.monotonic() + self.left
+        self.tick()
 
     def tick(self):
         if self.ends and self.remaining() <= 0:
@@ -3139,11 +3204,15 @@ class PomodoroTile(Tile):
 
     def paint(self, painter, rect, look):
         share = 1 - self.remaining() / self.length if self.length else 0
+        _blink(self, painter, rect, look)
         idle = self.ends is None and self.left == self.length and self.phase == 'Focus' and self.round == 1
+        waiting = alarm.ringing(self) or (self.ends is None and self.left == self.length)
         self.ring_and_lines(painter, rect, share, _clock(self.remaining()),
-                            'Pomodoro' if idle else (self.phase if self.ends else 'Paused'))
+                            'Pomodoro' if idle else (self.phase if self.ends else
+                                                     (f'{self.phase} next' if waiting else 'Paused')))
 
     def toggle(self):
+        alarm.stop(self)
         if self.ends:
             self.left = self.remaining()
             self.ends = None
@@ -3152,12 +3221,17 @@ class PomodoroTile(Tile):
         self.tick()
 
     def skip(self):
+        alarm.stop(self)
         self.next_phase(sound=False)
         self.tick()
 
     def reset(self):
+        alarm.stop(self)
         self.setup()
         self.update()
+
+    def retire(self):
+        alarm.stop(self)
 
     def click(self, pos):
         content = QWidget()

@@ -17,9 +17,10 @@ text or a line on the window is ink().
 
 Glass: every window of the suite is a pane of glass, as Windows 11's own are.
 An app calls frost(window) once, before the window is first shown. A framed
-window then takes Windows' Acrylic under a veil of the suite's own (none
-from 50% transparency up: Acrylic alone, drawn by Windows, so it follows the
-window perfectly as it is dragged); a
+window then takes Windows' Acrylic alone (the glass is always at 100%
+transparency, glass_clear(); the veil of the suite's own that thinner choices
+put over it is none there), drawn by Windows, so it follows the window
+perfectly as it is dragged; a
 frameless one (a card, a menu, a toast, a shelf) draws its glass itself, from
 the screen behind it (see "glass from the screen"), with Windows' rounded
 corners and shadow - so it paints no shadow of its own (glass_on() says
@@ -71,7 +72,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplicat
 __all__ = ['ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install', 'Colors', 'is_dark', 'veil',
            'colors', 'ink', 'Words', 'words', 'draw_words', 'font', 'serif', 'paint_shadow', 'card_style', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
            'glass_on', 'frost', 'paint_glass', 'css', 'fade_in', 'LOOKS', 'look',
-           'glass_clear', 'set_glass_clear', 'glass_settled', 'CLEAR_DEFAULT', 'CLEAR_FORMER_MOST',
+           'glass_clear', 'CLEAR_DEFAULT', 'CLEAR_FORMER_MOST',
            'motion_on', 'motion_chosen', 'set_motion', 'MODES', 'mode', 'set_mode', 'app_mode', 'restyle',
            'on_restyle', 'light_up', 'BACKDROP_OPACITY', 'fade_out', 'stagger_in', 'GAME_DOWNLOADS',
            'game_quiet_chosen', 'set_game_quiet', 'game_downloads', 'set_game_downloads', 'game_in_front',
@@ -1410,57 +1411,46 @@ def _set_suite_value(name: str, kind: int, value) -> None:
         winreg.SetValueEx(key, name, 0, kind, value)
 
 
-CLEAR_DEFAULT = 25          # the glass's transparency as it was before it could be set
+CLEAR_DEFAULT = 100         # the glass's transparency: fixed at the clearest since 2026-12-04
+CLEAR_AS_ALWAYS = 25        # where its tint is as it was before it could be chosen (the scale's reference)
 CLEAR_FORMER_MOST = 50      # the clearest it could be chosen until 2026-11-26 (then shown as 100%)
-_CLEAR_NAME = 'GlassTransparency'     # 0 to 100, on this scale
-_CLEAR_FORMER_NAME = 'GlassClear'     # twice it, up to 100: the scale before, still kept for older copies
+_CLEAR_NAME = 'GlassTransparency'     # 0 to 100, on this scale: what the slider chose, while there was one
+_CLEAR_FORMER_NAME = 'GlassClear'     # twice it, up to 100: the scale before, still read by older copies
 _clear_value: int | None = None
 
 
 def glass_clear() -> int:
-    """How see-through the frosted glass is, 0 to 100, as chosen in Hanami: at 25 its tint is as it
-    has always been; higher thins it, to none at 50 (once the clearest it went, shown as 100%: the
-    user found that "about 60%" see-through, 2026-11-26), then thinner still - the readable tint,
-    the panels and a framed window's frosting too - to 100; lower thickens it, to twice at 0."""
+    """How see-through the frosted glass is, 0 to 100: always CLEAR_DEFAULT, the clearest (the user
+    took the Transparency slider out on 2026-12-04 and asked for 100% throughout). On its scale, 25
+    is the tint as it always was; 50 none of its own (once the clearest it went, shown as 100%:
+    the user found that "about 60%" see-through, 2026-11-26); past that, thinner still - the
+    readable tint, the panels and a framed window's frosting too - to 100."""
     global _clear_value
     if _clear_value is None:
         _clear_value = _read_clear()
+        _settle_saved()
     return _clear_value
 
 
 def _read_clear() -> int:
-    value = os.environ.get('SUITE_GLASS_CLEAR')            # tests and screenshots
-    if value is None:
-        value = _suite_value(_CLEAR_NAME)
-    if value is None:                                       # chosen on the scale before: the same glass
-        former = _suite_value(_CLEAR_FORMER_NAME)
-        value = None if former is None else (int(former) + 1) // 2
+    value = os.environ.get('SUITE_GLASS_CLEAR')            # screenshots, and tests of the scale
     try:
-        return max(0, min(100, int(value)))
-    except (TypeError, ValueError):
+        return max(0, min(100, int(value))) if value is not None else CLEAR_DEFAULT
+    except ValueError:
         return CLEAR_DEFAULT
 
 
-def set_glass_clear(value: int) -> None:
-    """Set the glass's transparency (Hanami's settings do, as its slider moves): this app's glass
-    windows are drawn again at once, and every other app takes it within seconds. Only the glass
-    is drawn again - not every style sheet - so dragging the slider stays smooth."""
-    global _clear_value
-    import winreg
-    _clear_value = max(0, min(100, int(value)))
-    _set_suite_value(_CLEAR_NAME, winreg.REG_DWORD, _clear_value)
-    # A copy of an app from before 2026-11-26 reads the scale before: the same glass, as near as it goes.
-    _set_suite_value(_CLEAR_FORMER_NAME, winreg.REG_DWORD, min(100, 2 * _clear_value))
-    app = QApplication.instance()
-    for window in app.topLevelWidgets() if app is not None else ():
-        if window.isVisible() and window.property(_FROSTED):
-            window.update()
-
-
-def glass_settled() -> None:
-    """The transparency slider let go: the panels' style sheets take the new tint too (only the
-    glass follows it as it is dragged)."""
-    _suite_changed()
+def _settle_saved() -> None:
+    """A transparency the slider once saved becomes the fixed one, so that a copy of an app from
+    before (which still reads it) shows the same glass as the rest: GlassClear at its most."""
+    try:
+        import winreg
+        if _suite_value(_CLEAR_NAME) not in (None, CLEAR_DEFAULT):
+            _set_suite_value(_CLEAR_NAME, winreg.REG_DWORD, CLEAR_DEFAULT)
+        if _suite_value(_CLEAR_FORMER_NAME) not in (None, 100):
+            _set_suite_value(_CLEAR_FORMER_NAME, winreg.REG_DWORD, 100)
+    except (ImportError, OSError, TypeError, ValueError):
+        pass
 
 
 def _beyond() -> float:
@@ -1480,7 +1470,7 @@ def _clear_scaled(base: float, lift: float = 0.0, most: float = 255.0) -> int:
     85% the user once saw the text behind a window read as clearly as its own) up to
     CLEAR_FORMER_MOST, then on to READABLE_CLEAREST at 100%. Up to most, unless chosen thicker than
     it has always been."""
-    share = max(0.0, (CLEAR_FORMER_MOST - glass_clear()) / (CLEAR_FORMER_MOST - CLEAR_DEFAULT))  # 1 as always, 0 clear
+    share = max(0.0, (CLEAR_FORMER_MOST - glass_clear()) / (CLEAR_FORMER_MOST - CLEAR_AS_ALWAYS))  # 1 as always, 0 clear
     if share >= 1:
         return int(min(255.0, min(most, base + lift) * share))
     readable = READABLE_SHARE - _beyond() * (READABLE_SHARE - READABLE_CLEAREST)
@@ -1552,18 +1542,47 @@ def app_mode(name: str) -> None:
 
 
 def _scheme() -> Qt.ColorScheme:
-    """Light or dark as chosen - the app's own choice, else the suite's; Unknown: as Windows is."""
+    """Light or dark as chosen - the app's own choice, else the suite's; as Windows is (its own
+    setting, read here: _windows_scheme), or Unknown where that can't be read."""
     chosen = _app_mode if _app_mode != 'system' else mode()
-    return {'light': Qt.ColorScheme.Light, 'dark': Qt.ColorScheme.Dark}.get(chosen, Qt.ColorScheme.Unknown)
+    scheme = {'light': Qt.ColorScheme.Light, 'dark': Qt.ColorScheme.Dark}.get(chosen)
+    return scheme if scheme is not None else _windows_scheme()
+
+
+def _windows_scheme() -> Qt.ColorScheme:
+    """Windows' own light or dark for apps (Settings > Personalisation > Colours), from its setting.
+    Qt's own idea of it can go wrong and stay wrong: after a full-screen game closed, Dockline's bar
+    turned to the light glass with dark words while Windows stayed dark (2026-12-03)."""
+    if QGuiApplication.platformName() != 'windows':
+        return Qt.ColorScheme.Unknown
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as key:
+            light = winreg.QueryValueEx(key, 'AppsUseLightTheme')[0]
+    except (OSError, ImportError):
+        return Qt.ColorScheme.Unknown
+    return Qt.ColorScheme.Light if light else Qt.ColorScheme.Dark
 
 
 def _apply_mode(starting: bool = False) -> None:
-    """Show the app light or dark, as chosen. Qt then says the scheme changed, and everything
-    restyles (install). As the app starts, a choice of Windows' leaves Qt as it is."""
+    """Show the app light or dark, as chosen, or as Windows is. Qt then says the scheme changed,
+    and everything restyles (install). As the app starts, nothing known leaves Qt as it is."""
     app = QGuiApplication.instance()
-    if app is None or (starting and _scheme() == Qt.ColorScheme.Unknown):
+    scheme = _scheme()
+    if app is None or (starting and scheme == Qt.ColorScheme.Unknown):
         return
-    app.styleHints().setColorScheme(_scheme())
+    if app.styleHints().colorScheme() != scheme or scheme == Qt.ColorScheme.Unknown:
+        app.styleHints().setColorScheme(scheme)
+
+
+def _keep_scheme() -> None:
+    """Every couple of seconds: light or dark is still as chosen (or as Windows is). Put back at
+    once, whatever turned it - Windows going light or dark, or Qt losing track of it."""
+    app = QGuiApplication.instance()
+    scheme = _scheme()
+    if app is not None and scheme != Qt.ColorScheme.Unknown and app.styleHints().colorScheme() != scheme:
+        app.styleHints().setColorScheme(scheme)
 
 
 def _look_changed() -> None:
@@ -1577,6 +1596,8 @@ def _look_changed() -> None:
         if mode_changed:
             _apply_mode()
         _suite_changed()
+        return
+    _keep_scheme()
 
 
 # --------------------------------------------------------------------------- games
