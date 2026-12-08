@@ -935,6 +935,67 @@ def is_minimised(hwnd) -> bool:
     return bool(user32.IsIconic(hwnd))
 
 
+UAC_PROGRAM = 'consent.exe'
+
+
+def is_uac_request(hwnd) -> bool:
+    """A UAC prompt waiting on the taskbar ('Zen Installer is requesting your permission'): Windows
+    parks one there when the program asking was not in front. Its window is consent.exe's."""
+    pid = window_pid(hwnd)
+    path = process_path(pid)
+    name = os.path.basename(path) if path else process_exe(pid)      # SYSTEM's may refuse its path
+    return name.lower() == UAC_PROGRAM
+
+
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD), ('pid', wintypes.DWORD),
+                ('heap', ctypes.c_void_p), ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                ('parent', wintypes.DWORD), ('priority', ctypes.c_long), ('flags', wintypes.DWORD),
+                ('exe', ctypes.c_wchar * 260)]
+
+
+_toolhelp = ctypes.WinDLL('kernel32')
+_toolhelp.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_toolhelp.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_toolhelp.Process32FirstW.argtypes = _toolhelp.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+_toolhelp.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
+def process_exe(pid: int) -> str:
+    """A process's file name ('consent.exe') from the process list, which any program may read, even
+    for a process whose path it may not open; '' if it is gone."""
+    snap = _toolhelp.CreateToolhelp32Snapshot(0x2, 0)                 # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return ''
+    entry = _ProcessEntry()
+    entry.size = ctypes.sizeof(_ProcessEntry)
+    try:
+        more = _toolhelp.Process32FirstW(snap, ctypes.byref(entry))
+        while more:
+            if entry.pid == pid:
+                return entry.exe
+            more = _toolhelp.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        _toolhelp.CloseHandle(snap)
+    return ''
+
+
+user32.IsWindow.argtypes = [HWND]
+user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+user32.OpenInputDesktop.restype = wintypes.HANDLE
+user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+
+
+def secure_desktop_up() -> bool:
+    """True while the secure desktop (a UAC prompt, Ctrl+Alt+Del) has the screen: no ordinary program
+    may open the desktop taking input then."""
+    desk = user32.OpenInputDesktop(0, False, 0x0001)           # DESKTOP_READOBJECTS
+    if not desk:
+        return True
+    user32.CloseDesktop(desk)
+    return False
+
+
 def activate(hwnd) -> None:
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)               # SW_RESTORE
