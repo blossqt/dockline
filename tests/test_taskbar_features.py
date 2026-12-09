@@ -1206,6 +1206,23 @@ class AlarmTests(Temp):
         self.assertFalse(self.alarm.ringing())
         self.assertEqual(self.sounds, [True, False])
 
+    def test_reset_starts_the_card_over_from_round_one(self):
+        from PySide6.QtWidgets import QPushButton
+        dock = self.dock()
+        pomodoro = next(t for t in dock.tiles if t.ID == 'pomodoro')
+        pomodoro.toggle()
+        for _ in range(4):                                        # focus, break, focus, break: round 3
+            pomodoro.skip()
+        self.assertEqual((pomodoro.phase, pomodoro.round), ('Focus', 3))
+        pomodoro.click_now(pomodoro.rect().center())
+        self.assertIn('round 3 of 4', pomodoro.phase_label.text())
+        reset = next(b for b in pomodoro.card.findChildren(QPushButton) if b.text() == 'Reset')
+        reset.click()
+        self.assertEqual((pomodoro.phase, pomodoro.round, pomodoro.ends), ('Focus', 1, None))
+        self.assertEqual(pomodoro.phase_label.text(), 'Focus · round 1 of 4')   # the open card shows it
+        self.assertEqual(pomodoro.big.text(), '25:00')
+        pomodoro.card.close()
+
     def test_timer_rings_and_again_restarts_it(self):
         dock = self.dock()
         timer = next(t for t in dock.tiles if t.ID == 'timer')

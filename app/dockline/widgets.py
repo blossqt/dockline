@@ -3149,13 +3149,18 @@ class PomodoroTile(Tile):
     KEEPS_TIME = True
 
     def setup(self):
+        self.big = None
+        self.phase_label = None
+        self.start_over()
+
+    def start_over(self):
+        """Round 1's focus, not started. Only the timer's own state: an open card keeps its labels,
+        which the next tick shows it in (Reset once cut them loose, so the card kept 'round 3 of 4')."""
         self.phase = 'Focus'
         self.round = 1
         self.length = self.FOCUS
         self.left = float(self.FOCUS)
         self.ends: float | None = None
-        self.big = None
-        self.phase_label = None
 
     def remaining(self) -> float:
         return max(0.0, self.ends - time.monotonic()) if self.ends else self.left
@@ -3227,8 +3232,8 @@ class PomodoroTile(Tile):
 
     def reset(self):
         alarm.stop(self)
-        self.setup()
-        self.update()
+        self.start_over()
+        self.tick()
 
     def retire(self):
         alarm.stop(self)
@@ -3247,7 +3252,7 @@ class PomodoroTile(Tile):
         row.setSpacing(8)
         row.addWidget(_button('Start or pause', self.toggle, 'primary'))
         row.addWidget(_button('Skip', self.skip))
-        row.addWidget(_button('Reset', lambda: (self.reset(), self.tick())))
+        row.addWidget(_button('Reset', self.reset))
         layout.addLayout(row)
         self.open_card(content, 320)
 
