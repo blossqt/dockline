@@ -3307,6 +3307,32 @@ class AppIconTests(Temp):
         self.assertEqual(asked, [], 'a program with its own icon shows that')
         dock.deleteLater()
 
+    def test_program_icon_comes_from_its_file_not_the_shells_cache(self):
+        # The shell's cached icon for a program can be another's: Discord Canary showed Siemens NX
+        # 2306's on H's PC (2026-12-10), mintty.exe Snipping Tool's. The dock reads the file itself.
+        from PySide6.QtGui import QColor, QIcon, QPixmap
+        from dockline import widgets
+        stale = QPixmap(256, 256)
+        stale.fill(QColor(255, 0, 0))
+
+        class Stale:
+            def icon(self, info):
+                return QIcon(stale)
+        self.patched(app_id_of=lambda window: ('', False))
+        dock = self.make()
+        tile = self.apps(dock)
+        tile.provider = Stale()
+        explorer = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'explorer.exe')
+        pixmap = tile.icon_for(win.Group(explorer, [win.Window(311, 'Files', 9, explorer)]))
+        self.assertIsNotNone(pixmap)
+        image = pixmap.toImage()
+        centre = image.pixelColor(image.width() // 2, image.height() // 2)
+        self.assertNotEqual((centre.red(), centre.green(), centre.blue()), (255, 0, 0),
+                            'the shell\'s stale cached icon was shown')
+        self.assertIsNone(widgets.program_pixmap(str(some_shortcut()), 20, 1.0))     # shortcuts: the shell's
+        self.assertIsNotNone(widgets.program_pixmap(explorer, 20, 1.0))
+        dock.deleteLater()
+
     def test_icons_are_made_smaller_ahead_with_smooth_edges(self):
         from PySide6.QtGui import QColor, QPixmap
         dock = self.make()

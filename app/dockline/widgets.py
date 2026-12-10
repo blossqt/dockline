@@ -100,6 +100,15 @@ def small_only(icon: QIcon) -> bool:
     return True
 
 
+def program_pixmap(path: str, size: int, ratio: float) -> QPixmap | None:
+    """A program's own icon read from its file, size points at ratio; None for anything but a program
+    file, or one with no icon. Not the shell's cached icon for it, which can be stale and belong to
+    another program entirely (mintty.exe showed Snipping Tool's, Discord Canary Siemens NX's)."""
+    if not path.lower().endswith(('.exe', '.dll', '.scr', '.cpl')) or not win.has_own_icon(path):
+        return None
+    return AppsTile.file_pixmap(path, 0, size, ratio)
+
+
 class Tile(QWidget):
     ID = ''
     NAME = ''
@@ -1020,6 +1029,11 @@ class AppsTile(Tile):
             found = icon.pixmap(QSize(size, size), ratio)
             if not found.isNull() and found.width() >= size * ratio * 0.5:
                 pixmap = found
+                # drawn from the file itself: the shell's cached icon for a program can be another
+                # program's (Discord Canary showed Siemens NX 2306's on H's PC, 2026-12-10)
+                own = program_pixmap(path, size, ratio)
+                if own is not None and own.width() >= pixels * 0.5:
+                    pixmap = own
             if pixmap is not None and small_only(icon):  # often a build tool's placeholder
                 better = self.file_pixmap(win.icon_beside(path, _theme.is_dark()), 0, size, ratio)
                 if better is not None and better.width() >= pixels * 0.75:
@@ -2811,7 +2825,9 @@ class VolumeTile(Tile):
             icon.setStyleSheet(f"font-family: '{L.icon_family()}'; font-size: 15px;")
             icon.setAlignment(Qt.AlignCenter)
         elif row.key and not row.key.startswith('pid:'):
-            icon.setPixmap(provider.icon(QFileInfo(row.key)).pixmap(QSize(20, 20), self.devicePixelRatioF()))
+            ratio = self.devicePixelRatioF()
+            own = program_pixmap(row.key, 20, ratio)
+            icon.setPixmap(own if own is not None else provider.icon(QFileInfo(row.key)).pixmap(QSize(20, 20), ratio))
         name = 'System sounds' if row.system else (row.name or win.program_name(row.key))
         label = QLabel(name)
         label.setFixedWidth(96)
