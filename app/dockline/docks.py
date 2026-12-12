@@ -18,7 +18,11 @@ class Docks(QObject):
         self.extra: dict[str, Dock] = {}
         self.timer = QTimer(self)                 # Windows' setting changed, or a display came or went
         self.timer.setInterval(4000)
-        self.timer.timeout.connect(self.sync)
+        self.timer.timeout.connect(self.check)
+
+    def check(self) -> None:
+        self.sync()
+        sweep()
 
     def all(self) -> list[Dock]:
         return [self.main, *self.extra.values()]
@@ -28,9 +32,17 @@ class Docks(QObject):
         self.sync()
         self.timer.start()
         app = QGuiApplication.instance()
-        app.screenAdded.connect(lambda _: QTimer.singleShot(600, self.sync))
-        app.screenRemoved.connect(lambda _: QTimer.singleShot(0, self.sync))
-        app.primaryScreenChanged.connect(lambda _: QTimer.singleShot(0, self.sync))
+        app.screenAdded.connect(lambda _: QTimer.singleShot(600, self.displays_changed))
+        app.screenRemoved.connect(lambda _: QTimer.singleShot(0, self.displays_changed))
+        app.primaryScreenChanged.connect(lambda _: QTimer.singleShot(0, self.displays_changed))
+
+    def displays_changed(self) -> None:
+        """A monitor turned off or on: every dock lets go of what it showed off its bar, then each
+        display gets its dock."""
+        for dock in self.all():
+            dock.screens_changed()
+        self.sync()
+        sweep()
 
     def sync(self) -> None:
         """The main dock on Windows' main display - whichever that is now: with the main monitor turned
@@ -45,10 +57,7 @@ class Docks(QObject):
         for name in list(self.extra):                # first the second docks that no longer belong, so
             if name not in want or self.extra[name].target_screen is not want[name] \
                     or not self.extra[name].screen_alive():                 # the main one finds the room free
-                dock = self.extra.pop(name)
-                dock.stop()
-                dock.close()
-                dock.deleteLater()
+                self.extra.pop(name).dispose()
         if self.main.target_screen is not primary or not self.main.screen_alive():
             self.main.move_to(primary)
         for name, screen in want.items():
@@ -70,3 +79,21 @@ class Docks(QObject):
         self.timer.stop()
         for dock in self.all():
             dock.stop()
+
+
+def sweep() -> None:
+    """Any magnified icons, dragged icon or previews whose apps strip has gone (with its dock)
+    are closed: left over, they stayed frozen on screen."""
+    from PySide6.QtWidgets import QApplication
+    from . import rescale
+    from .motion import Lift, Magnifier
+    from .previews import Previews
+    for window in QApplication.topLevelWidgets():
+        if isinstance(window, (Magnifier, Lift, Previews)) and not rescale.alive(getattr(window, 'strip', None)):
+            if isinstance(window, Previews):
+                try:
+                    window.drop_thumbs()
+                except Exception:
+                    pass
+            window.hide()
+            window.deleteLater()

@@ -931,6 +931,30 @@ class Dock(QWidget):
 
     def screen_changed(self, *_) -> None:
         self.place_soon.start()
+        self.screens_changed()
+
+    def screens_changed(self) -> None:
+        """A display came, went or changed: each widget lets go of what it showed off the bar
+        (magnified icons, previews, cards), placed and scaled for the displays as they were."""
+        for tile in list(getattr(self, 'tiles', [])):
+            try:
+                tile.screens_changed()
+            except RuntimeError:                     # its Qt side already went
+                pass
+
+    def dispose(self) -> None:
+        """This dock is no longer wanted (its display went, or became the main one): give the screen
+        back, and close its widgets' own windows too - they have none of the dock's as parent, and
+        a second dock's magnified icons and previews outlived it, frozen on screen."""
+        self.stop()
+        for tile in list(getattr(self, 'tiles', [])):
+            if hasattr(tile, 'retire'):
+                try:
+                    tile.retire()
+                except RuntimeError:
+                    pass
+        self.close()
+        self.deleteLater()
 
     def screen_alive(self) -> bool:
         """The display it was given still exists (a monitor turned off is taken away by Qt)."""
@@ -953,6 +977,7 @@ class Dock(QWidget):
         self._screen_connected = False
         if self.appbar is not None:
             self.appbar.remove()
+        self.screens_changed()
         self.target_screen = screen
         self._device = ''
         self.band = QRect()
@@ -961,6 +986,9 @@ class Dock(QWidget):
             return
         screen.geometryChanged.connect(self.screen_changed)
         self._screen_connected = True
+        handle = self.windowHandle()
+        if handle is not None and handle.screen() is not screen:
+            handle.setScreen(screen)                 # Qt's scale for the bar is the new display's
         self.full_screen = False
         self.full_watch.stop()
         self.tucked = False
@@ -1044,6 +1072,7 @@ class Dock(QWidget):
                 self.stop()
             elif msg.message == WM_DISPLAYCHANGE:
                 self.place_soon.start()
+                QTimer.singleShot(0, self.screens_changed)
         return False, 0
 
     def moveEvent(self, event):

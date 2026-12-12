@@ -1103,6 +1103,66 @@ class DockTests(Temp):
         self.assertEqual(items, {'Restore': True, 'Move': False, 'Size': False, 'Minimize': True,
                                  'Maximize': False, 'Close': True})
 
+    def test_display_change_lets_go_of_magnified_icons_and_previews(self):
+        """Main monitor off and on (2026-12-12): the grown icons and a window's preview stayed over the
+        bar, at the other display's scale. A display change closes them; they come back fresh."""
+        from dockline import motion, previews
+        win.app_windows = lambda pid: [win.Window(101, 'One', 7, r'C:\a\one.exe'),
+                                       win.Window(102, 'Two', 7, r'C:\a\one.exe')]
+        dock = self.make()
+        dock.show()
+        tile = self.apps(dock)
+        tile.refresh()
+        dock.layout().activate()
+        layer = motion.Magnifier(tile)
+        tile._magnifier = layer
+        layer.follow(0.5)
+        panel = previews.Previews(tile)
+        tile._previews = panel
+        panel.show_for(0)
+        tile.hover_index = 0
+        self.assertTrue(layer.isVisible() and panel.isVisible())
+        dock.screens_changed()
+        self.assertFalse(layer.isVisible())
+        self.assertFalse(panel.isVisible())
+        self.assertIsNone(tile._magnifier)
+        self.assertIsNone(tile._previews)
+        self.assertEqual(tile.hover_index, -1)
+        self.assertFalse(tile.magnified())
+        dock.hide()
+
+    def test_dock_that_goes_takes_its_pop_up_windows(self):
+        """A second dock taken away (its display went, or became the main one) left its magnified
+        icons and previews on screen, frozen: they have no parent to go with."""
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from dockline import docks, motion, previews
+        win.app_windows = lambda pid: [win.Window(101, 'One', 7, r'C:\a\one.exe')]
+        dock = self.make()
+        dock.show()
+        tile = self.apps(dock)
+        tile.refresh()
+        dock.layout().activate()
+        layer = motion.Magnifier(tile)
+        tile._magnifier = layer
+        layer.follow(0.5)
+        panel = previews.Previews(tile)
+        tile._previews = panel
+        panel.show_for(0)
+        dock.dispose()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        left = [w for w in APP.topLevelWidgets() if isinstance(w, (motion.Magnifier, previews.Previews))
+                and w.isVisible()]
+        self.assertEqual(left, [])
+        # and one orphaned some other way is swept up
+        other = self.make()
+        strip = self.apps(other)
+        stray = motion.Magnifier(strip)
+        stray.show()
+        other.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        docks.sweep()
+        self.assertFalse(stray.isVisible())
+
     def test_frosted_band_leaves_out_the_magnified_icons(self):
         from PySide6.QtCore import QRect
         from dockline import look as L
@@ -1354,8 +1414,8 @@ class DisplayTests(unittest.TestCase):
 
             def start(self): pass
             def stop(self): self.stopped = True
-            def close(self): pass
-            def deleteLater(self): pass
+            def dispose(self): self.stopped = True
+            def screens_changed(self): self.settled = getattr(self, 'settled', 0) + 1
 
         class Gui:
             primary = None
@@ -1398,6 +1458,8 @@ class DisplayTests(unittest.TestCase):
         group.sync()
         self.assertIs(group.main.target_screen, dell)
         self.assertEqual(list(group.extra), ['DISPLAY2'])
+        group.displays_changed()                      # every dock lets go of its pop-ups first
+        self.assertTrue(all(getattr(d, 'settled', 0) for d in group.all()))
 
 
 class StyleTests(unittest.TestCase):

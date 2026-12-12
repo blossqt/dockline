@@ -28,7 +28,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixm
 from PySide6.QtWidgets import QWidget
 
 from . import look as L
-from . import motion, win
+from . import motion, rescale, win
 
 dwmapi = ctypes.WinDLL('dwmapi')
 
@@ -250,7 +250,7 @@ class Previews(QWidget):
         tile = self.strip.rects()[index] if index < len(self.strip.rects()) else QRectF(0, 0, 40, 40)
         centre = self.strip.mapToGlobal(QPoint(round(tile.center().x()), 0)).x()
         dock = self.strip.dock
-        screen_obj = dock.screen() or (dock.target_screen if dock.screen_alive() else QGuiApplication.primaryScreen())
+        screen_obj = (dock.target_screen if dock.screen_alive() else None) or dock.screen() or QGuiApplication.primaryScreen()
         if screen_obj is None:
             return
         screen = screen_obj.geometry()
@@ -268,6 +268,8 @@ class Previews(QWidget):
             finally:
                 self._clearing = False
             self.take_band(QRect(screen.left(), y, screen.width(), height))
+        if was is None:
+            rescale.keep_scale(self, target, screen_obj)
         if not moving:
             self.setGeometry(target)
         self.show()
