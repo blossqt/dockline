@@ -191,6 +191,15 @@ class Tile(QWidget):
     def retire(self):
         """The tile is leaving the dock: let go of anything outside it."""
 
+    def screens_changed(self):
+        """A display came, went or changed (a monitor turned off and on): what the tile showed
+        outside the bar was placed and scaled for the displays as they were, so it goes."""
+        if self.card is not None:
+            try:
+                self.card.close()
+            except RuntimeError:
+                self.card = None
+
     # -- motion
     def fade(self, attribute: str, to: float, ms: int) -> None:
         """Ease self.<attribute> to a value, redrawing as it goes."""
@@ -585,6 +594,31 @@ class AppsTile(Tile):
     def resizeEvent(self, event):                    # or grew for a new app
         super().resizeEvent(event)
         self.dock.keep_magnifier()
+
+    def screens_changed(self):
+        """A display came, went or changed: the magnified icons, a dragged one and the previews are
+        windows of their own, over the bar as it was. With the main monitor turned off and on
+        (2026-12-12) the grown icons and a window's preview stayed over the bar, at the other
+        display's scale. They go, and are made afresh - at the scale of the display they then show
+        on - the next time the pointer comes."""
+        super().screens_changed()
+        self.hover_index = -1
+        self.dwell.stop()
+        if self._previews is not None:
+            self._previews.close_now()
+            self._previews.deleteLater()
+            self._previews = None
+        layer = getattr(self, '_magnifier', None)
+        if layer is not None:
+            layer.drop()
+            layer.deleteLater()
+            self._magnifier = None
+        if self._lift is not None and self.dragged is None:
+            self._lift.stop()
+            self._lift.close()
+            self._lift.deleteLater()
+            self._lift = None
+        self.update()
 
     def retire(self):
         self.animator.stop()

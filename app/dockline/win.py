@@ -1740,3 +1740,20 @@ def program_name(path: str) -> str:
         _descriptions.clear()
     _descriptions[path] = name
     return name
+
+
+user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = wintypes.HANDLE
+
+
+def scale_at(x: int, y: int) -> float | None:
+    """How much Windows scales the display holding a point in its own pixels (1.25 at 125%), or
+    None if it can't say."""
+    try:
+        monitor = user32.MonitorFromPoint(wintypes.POINT(x, y), 2)     # MONITOR_DEFAULTTONEAREST
+        dpi_x, dpi_y = wintypes.UINT(), wintypes.UINT()
+        if not monitor or ctypes.windll.shcore.GetDpiForMonitor(monitor, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y)):
+            return None
+        return dpi_x.value / 96
+    except (OSError, AttributeError, ValueError):
+        return None
