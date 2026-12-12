@@ -18,6 +18,7 @@ from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPen, Q
 from PySide6.QtWidgets import QWidget
 
 from . import look as L
+from . import rescale
 from . import suitetheme as theme
 
 OPEN_MS = 220          # a card or the dock coming in
@@ -327,6 +328,9 @@ class Magnifier(QWidget):
             self.timer.start(max(4, theme.frame_interval()))
         if self.want and not self.isVisible():
             self.place()
+            if rescale.keep_scale(self, self.geometry(), self.strip.dock.target_screen
+                                  if self.strip.dock.screen_alive() else None):
+                self.place()
             self.show()
         self.step()
 
@@ -547,6 +551,8 @@ class Lift(QWidget):
         self.opacity = 1.0
         self.scale = 1.0
         self.carry(centre)
+        if rescale.keep_scale(self, self.geometry()):
+            self.carry(centre)
         self.show()
         self.anim = run(self, HOVER_MS, lambda p: self.set_scale(1.0 + (LIFT - 1.0) * p),
                         easing=QEasingCurve(QEasingCurve.OutCubic))
