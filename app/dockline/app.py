@@ -196,6 +196,8 @@ def main(argv: list[str]) -> int:
 
     server.newConnection.connect(knock)
     docks.start()
+    from .dock import refresh_startup
+    refresh_startup()                        # an old Run entry becomes a sign-in task (its own thread)
     link = _join_hanami(app, dock)
     if not Path(cfg.path).exists():
         cfg.save()

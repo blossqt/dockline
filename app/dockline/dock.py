@@ -41,10 +41,9 @@ WM_QUERYENDSESSION, WM_DISPLAYCHANGE = 0x11, 0x7E
 
 
 def set_startup(on: bool) -> None:
-    """Start with Windows, or not - through suitestart, as a sign-in task Windows starts at once
-    rather than a Run entry at the back of its slow queue (the bar came up 2.8 min after a restart,
-    2026-12-13). Called at each start, so an old Run entry becomes a task. schtasks takes a moment:
-    on a thread of its own."""
+    """Start with Windows, or not (the Settings switch) - through suitestart, as a sign-in task
+    Windows starts at once rather than a Run entry at the back of its slow queue (the bar came up
+    2.8 min after a restart, 2026-12-13). schtasks takes a moment: on a thread of its own."""
     import threading
 
     from . import suitestart
@@ -59,6 +58,23 @@ def set_startup(on: bool) -> None:
             import traceback
             traceback.print_exc()
     threading.Thread(target=apply, name='dockline-sign-in', daemon=True).start()
+
+
+def refresh_startup() -> None:
+    """At each start: an old Run entry of this copy (or of one that is gone) becomes a sign-in
+    task. Until 0.5.81 only the Settings switch moved it, so a Dockline started with Windows
+    before then stayed in the Run queue (2 min after sign-in, 2026-12-13)."""
+    import threading
+
+    from . import suitestart
+
+    def refresh():
+        try:
+            suitestart.refresh('Dockline')
+        except Exception:  # noqa: BLE001 - the Run entry still starts it
+            import traceback
+            traceback.print_exc()
+    threading.Thread(target=refresh, name='dockline-sign-in', daemon=True).start()
 
 
 def menu_css(look: L.Look, fill=None) -> str:
