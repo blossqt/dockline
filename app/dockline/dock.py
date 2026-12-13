@@ -34,6 +34,7 @@ ABOVE_BAR = 8         # px between the bar and a menu or card opened from it
 PEEK_MS = 60          # ms between looks at the pointer (auto-hide), near the edge or with the dock out
 PEEK_FAR_MS = 120     # and while it is tucked away, with the pointer further than PEEK_FAR px from the edge
 PEEK_FAR = 240
+GLASS_AHEAD = 80       # px from the edge where a tucked bar's glass is made ahead of it coming up
 FULL_LOOK_S = 0.5     # s between a docked bar's own looks for a full-screen app on its display
 DEVICE_FRESH_S = 3.0      # seconds a dock trusts its display's Windows name
 ARRIVE_FIRST_MS = 450  # ms a docked bar waits at start for the hidden Windows taskbar to slide away
@@ -744,9 +745,18 @@ class Dock(QWidget):
         away = (self.height() + 2 * L.MARGIN + 6) * (-1 if self.edge == 'top' else 1)
         now = self.y() - rest.y() if self.isVisible() else away
         start, end = (now if not coming or self.isVisible() else away, 0) if coming else (now, away)
-        if coming:
-            self.setGeometry(rest.translated(0, start))
+        if coming and not self.isVisible():
+            # Shown where it rests, then put where the slide starts before it is ever drawn: its glass
+            # is taken (or made ahead: watch_pointer) for where it will rest, not for a spot mostly
+            # off the screen.
+            self._suite_gliding = False
+            self.setGeometry(rest)
             self.show()
+            self.move(rest.x(), rest.y() + start)
+        # Glides: the glass it has is kept and nothing is drawn again as it moves - Windows moves the
+        # picture. Taken again and drawn again for each step, the slide ran at 15-24 frames a second
+        # on the laptop (2026-12-13).
+        self._suite_gliding = True
         self.sliding = True
 
         def step(progress):
@@ -755,6 +765,7 @@ class Dock(QWidget):
         def done():
             self._slide = None
             self.sliding = False
+            self._suite_gliding = False
             if coming:
                 self.place()
                 if self.geometry() != self.resting and not self.resting.isNull():
@@ -937,6 +948,12 @@ class Dock(QWidget):
             # the 17 wakings a second a hidden dock had. Near it, as often as ever.
             far = (pos.y() - g.top()) if self.edge == 'top' else (g.bottom() - pos.y())
             wanted = PEEK_FAR_MS if far > PEEK_FAR else PEEK_MS
+            if far <= GLASS_AHEAD and not self.resting.isNull() \
+                    and time.monotonic() - getattr(self, '_glass_made_at', 0.0) > 0.3:
+                # the pointer nears the edge: its glass made ahead, off the windows' thread, so it
+                # comes up at once rather than first taking the screen behind it (82 ms on the laptop)
+                self._glass_made_at = time.monotonic()
+                theme.prepare_glass(self, self.resting)
             if self.peek.interval() != wanted:
                 self.peek.setInterval(wanted)
             inside = g.left() <= pos.x() <= g.right()
