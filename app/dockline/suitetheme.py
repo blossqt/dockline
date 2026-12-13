@@ -2746,7 +2746,11 @@ class _Grabber(QObject):
         key, then = self._waiting.pop(token, (None, None))
         self._busy.discard(key)
         if then is not None:
-            then(made)
+            try:
+                then(made)
+            except RuntimeError as error:       # the window it was for was deleted while its shot was
+                if 'already deleted' not in str(error):     # on its way: nothing to give it
+                    raise
 
 
 _grabber_thread = None

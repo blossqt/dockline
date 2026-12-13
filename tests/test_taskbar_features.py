@@ -3733,6 +3733,48 @@ class CentredTextTests(Temp):
             dock.deleteLater()
 
 
+class PaceTests(unittest.TestCase):
+    """A paced window is drawn at most once a frame, however often it is asked (a 1000 Hz mouse over
+    the apps asked hundreds of times a second: 65-88% of a core, 2026-12-13)."""
+
+    def test_asked_without_end_drawn_once_a_frame(self):
+        import time
+        from PySide6.QtCore import QTimer
+        from dockline import pace
+
+        class Counted(QWidget):
+            drawn = 0
+
+            def paintEvent(self, _):
+                Counted.drawn += 1
+
+        def drawn_in_a_second(paced: bool) -> int:
+            widget = Counted()
+            Counted.drawn = 0
+            if paced:
+                pace.install(widget)
+            widget.resize(200, 50)
+            widget.show()
+            asking = QTimer()
+            asking.timeout.connect(widget.update)
+            asking.start(0)
+            end = time.perf_counter() + 1.0
+            while time.perf_counter() < end:
+                APP.processEvents()
+            asking.stop()
+            for _ in range(30):
+                APP.processEvents()
+                time.sleep(0.002)
+            widget.close()
+            return Counted.drawn
+
+        frames = 1 / pace.frame_seconds()
+        drawn = drawn_in_a_second(True)
+        self.assertLessEqual(drawn, frames * 1.25 + 3)
+        self.assertGreaterEqual(drawn, frames * 0.5)          # still drawn every frame, not starved
+        self.assertGreater(drawn_in_a_second(False), drawn * 3)
+
+
 class PlacementTests(Temp):
     """Where the bar goes with auto-hide off. The user's second display (2026-11-30) is 1920x1200 at
     125%, left of and lower than the 100% main one: Windows puts it at (-1920, 719); Qt, keeping the

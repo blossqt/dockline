@@ -155,6 +155,9 @@ class Dock(QWidget):
         self.setWindowIcon(L.app_icon())
         self.cfg = cfg
         self.testing = testing
+        if not testing:
+            from . import pace
+            pace.install(self)                    # drawn once a frame, however often the pointer moves
         self.main = main                      # the main display's dock: widgets, Settings, the taskbar
         if not testing:
             # The Glass style is the suite's Frosted: the screen behind the bar, blurred (taken and

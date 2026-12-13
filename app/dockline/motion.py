@@ -296,6 +296,8 @@ class Magnifier(QWidget):
         self.strip = strip
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
+        from . import pace
+        pace.install(self)                       # drawn once a frame, however often the pointer moves
         self.pointer: float | None = None       # where the row is centred, in slots (eased toward target)
         self.target: float | None = None
         self.strength = 0.0
@@ -323,7 +325,8 @@ class Magnifier(QWidget):
                 self.pointer = pointer_slots
         if not on():
             self.strength, self.pointer = self.want, self.target
-        if not self.timer.isActive():
+        running = self.timer.isActive()
+        if not running:
             self.last = time.perf_counter()
             self.timer.start(max(4, theme.frame_interval()))
         if self.want and not self.isVisible():
@@ -332,7 +335,10 @@ class Magnifier(QWidget):
                                   if self.strip.dock.screen_alive() else None):
                 self.place()
             self.show()
-        self.step()
+        # Stepped by its timer once a frame while it runs: stepped (and redrawn) on every move of the
+        # pointer too, a 1000 Hz mouse drew it hundreds of times a second (2026-12-13).
+        if not running or not on():
+            self.step()
 
     def drop(self) -> None:
         """Stop magnifying at once (an icon is being dragged)."""
