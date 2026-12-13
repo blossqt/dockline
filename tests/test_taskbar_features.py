@@ -3756,6 +3756,42 @@ class PlacementTests(Temp):
         self.assertEqual(physical_screen(g, 1.0), (0, 0, 1920, 1080))
         self.assertEqual(to_logical((0, 1028, 1920, 1080), g, (0, 0, 1920, 1080), 1.0), QRect(0, 1028, 1920, 52))
 
+    def test_usable_area_is_windows_own_not_qts_kept_one(self):
+        """A laptop at 125% (1920x1080, Qt 1536x864): Qt kept the work area from before the taskbar was
+        hidden (816 high), and the auto-hidden bar rested a taskbar above the bottom (2026-12-13)."""
+        from PySide6.QtCore import QRect
+        from dockline.dock import usable_area
+        g, stale = QRect(0, 0, 1536, 864), QRect(0, 0, 1536, 816)
+        whole = (0, 0, 1920, 1080)
+        self.assertEqual(usable_area(g, 1.25, (whole, whole), stale, 'bottom', False).bottom(), g.bottom())
+        # the taskbar shown, and kept: the bar stays above it
+        shown = (whole, (0, 0, 1920, 1020))
+        self.assertEqual(usable_area(g, 1.25, shown, stale, 'bottom', False), QRect(0, 0, 1536, 816))
+        # hidden by Dockline but Windows still keeps its band: the screen's own bottom
+        self.assertEqual(usable_area(g, 1.25, shown, stale, 'bottom', True).bottom(), g.bottom())
+        self.assertEqual(usable_area(g, 1.25, None, stale, 'bottom', True).bottom(), g.bottom())
+        self.assertEqual(usable_area(g, 1.25, None, stale, 'bottom', False), stale)
+        # on top, a taskbar at the top is let go of the same way
+        top = (whole, (0, 60, 1920, 1080))
+        self.assertEqual(usable_area(g, 1.25, top, stale, 'top', True).top(), 0)
+        self.assertEqual(usable_area(g, 1.25, top, stale, 'top', False).top(), 48)
+
+    def test_usable_area_on_a_scaled_second_display(self):
+        from PySide6.QtCore import QRect
+        from dockline.dock import usable_area
+        g = QRect(-1920, 719, 1536, 960)                   # 1920x1200 at 125%, left of and lower than main
+        whole = (-1920, 719, 0, 1919)
+        room = usable_area(g, 1.25, (whole, (-1920, 719, 0, 1859)), QRect(g), 'bottom', False)
+        self.assertEqual(room, QRect(-1920, 719, 1536, 912))
+        self.assertEqual(usable_area(g, 1.25, (whole, (-1920, 719, 0, 1859)), QRect(g), 'bottom', True).bottom(),
+                         g.bottom())
+        # 150% and 175% laptops: the bottom always lands on the display's own
+        for ratio, size in ((1.5, (1280, 720)), (1.75, (1097, 617))):
+            g = QRect(0, 0, *size)
+            whole = (0, 0, round(size[0] * ratio), round(size[1] * ratio))
+            self.assertEqual(usable_area(g, ratio, (whole, whole), QRect(0, 0, size[0], 600), 'bottom', False).bottom(),
+                             g.bottom())
+
     def test_docked_bar_fills_the_band_with_its_widgets_in_the_middle(self):
         from PySide6.QtCore import QRect
         from dockline import look as L

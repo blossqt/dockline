@@ -127,6 +127,24 @@ def to_logical(rect, g: QRect, physical, ratio: float) -> QRect:
     return QRect(x, y, round((right - left) / ratio), round((bottom - top) / ratio))
 
 
+def usable_area(g: QRect, ratio: float, known, fallback: QRect, edge: str, taskbar_hidden: bool) -> QRect:
+    """The part of a display windows may use, in Qt's pixels: Windows' own work area as it is now
+    (known: the win.monitors() entry for the display), else Qt's (fallback). Qt reads a display's
+    work area once and keeps it, so a taskbar Dockline hid after Qt looked (at sign-in, since 0.5.80
+    starts it straight away) still held its band in Qt's, and the auto-hidden bar rested a taskbar's
+    height above the bottom of a laptop's screen (2026-12-13). With the Windows taskbar hidden by
+    Dockline, the edge the bar sits on is the screen's own, whatever Windows still keeps there."""
+    room = QRect(fallback)
+    if known:
+        room = to_logical(known[1], g, physical_screen(g, ratio, known), ratio)
+    if taskbar_hidden:
+        if edge == 'top':
+            room.setTop(g.top())
+        else:
+            room.setBottom(g.bottom())
+    return room & g if room.intersects(g) else QRect(g)
+
+
 class Dock(QWidget):
     def __init__(self, cfg, testing: bool = False, screen=None, main: bool = True):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint |
@@ -423,7 +441,7 @@ class Dock(QWidget):
         if self.autohide():                          # no screen space kept for it, as an auto-hidden taskbar
             if self.appbar is not None:
                 self.appbar.remove()
-            room = screen.availableGeometry()        # above the Windows taskbar when it shows
+            room = self.usable()                     # above the Windows taskbar when it shows
             top = room.top() if self.edge == 'top' else room.bottom() + 1 - thickness
             self.band = QRect(g.left(), top, g.width(), thickness)
             self.resting = self.compact(self.band)
@@ -443,6 +461,24 @@ class Dock(QWidget):
             self.set_sides(self.sides_for(target.width()))
         if target != self.geometry() and not self.sliding and self._fit is None:
             self.setGeometry(target)
+
+    def usable(self) -> QRect:
+        """Its display's usable_area, looked up at most every half a second (the pointer is watched
+        many times a second)."""
+        screen = self.target_screen
+        g, ratio = screen.geometry(), screen.devicePixelRatio()
+        key = (g.getRect(), ratio, self.edge, bool(self.cfg['hide_taskbar']))
+        now = time.monotonic()
+        kept = getattr(self, '_usable', None)
+        if kept and kept[0] == key and now - kept[1] < 0.5:
+            return QRect(kept[2])
+        try:
+            known = next((m for m in win.monitors().values() if m[0][:2] == (g.left(), g.top())), None)
+        except Exception:
+            known = None
+        room = usable_area(g, ratio, known, screen.availableGeometry(), self.edge, bool(self.cfg['hide_taskbar']))
+        self._usable = (key, now, QRect(room))
+        return room
 
     def compact(self, band: QRect) -> QRect:
         """A bar in the middle of the band, as wide as its widgets and apps, at most the band - or,
@@ -885,7 +921,7 @@ class Dock(QWidget):
             if self.peek.interval() != wanted:
                 self.peek.setInterval(wanted)
             inside = g.left() <= pos.x() <= g.right()
-            room = self.target_screen.availableGeometry()
+            room = self.usable()
             if self.edge == 'top':
                 at_edge = pos.y() <= g.top() or (room.top() > g.top() and abs(pos.y() - room.top()) <= 1)
             else:                                    # the screen's edge, or the Windows taskbar's top
@@ -1285,7 +1321,7 @@ class Dock(QWidget):
         is not from the bar (above False: a preview's window menu, over the previews)."""
         size = menu.sizeHint()
         if above:
-            screen = self.target_screen.availableGeometry() if not self.testing else self.geometry()
+            screen = self.usable() if not self.testing else self.geometry()
             x = max(screen.left() + L.MARGIN, min(where.x() - 12, screen.right() - L.MARGIN - size.width()))
             bar = self.geometry()
             y = bar.bottom() + 1 + ABOVE_BAR if self.edge == 'top' else bar.top() - ABOVE_BAR - size.height()
