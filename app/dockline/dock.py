@@ -6,7 +6,6 @@ import ctypes
 import os
 import sys
 import time
-import winreg
 from ctypes import wintypes
 
 from PySide6.QtCore import QEventLoop, QPoint, QPointF, QRect, QRectF, Qt, QTimer
@@ -24,7 +23,6 @@ from .notices import Notices
 from .config import NEW_WIDGETS, ONLY_WITH_TWO_KEYBOARDS
 from .widgets import REGISTRY
 
-RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 ALERT_HOLD = 1.2      # s an alert keeps a hidden dock out, once it is in
 ALERT_SLIDE = 0.22    # s the dock takes to come in
 NOTICE_GAP = 60.0     # s: at most one notification brings the dock out in this time
@@ -42,26 +40,25 @@ ARRIVE_FIRST_MS = 450  # ms a docked bar waits at start for the hidden Windows t
 WM_QUERYENDSESSION, WM_DISPLAYCHANGE = 0x11, 0x7E
 
 
-def start_command() -> str:
-    if getattr(sys, 'frozen', False):
-        return f'"{sys.executable}"'
-    pythonw = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
-    main = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'main.py')
-    return f'"{pythonw}" "{main}"'
-
-
 def set_startup(on: bool) -> None:
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+    """Start with Windows, or not - through suitestart, as a sign-in task Windows starts at once
+    rather than a Run entry at the back of its slow queue (the bar came up 2.8 min after a restart,
+    2026-12-13). Called at each start, so an old Run entry becomes a task. schtasks takes a moment:
+    on a thread of its own."""
+    import threading
+
+    from . import suitestart
+
+    def apply():
+        try:
             if on:
-                winreg.SetValueEx(key, 'Dockline', 0, winreg.REG_SZ, start_command())
-            else:
-                try:
-                    winreg.DeleteValue(key, 'Dockline')
-                except FileNotFoundError:
-                    pass
-    except OSError:
-        pass
+                suitestart.turn_on('Dockline')
+            elif suitestart.is_on('Dockline'):
+                suitestart.turn_off('Dockline')
+        except Exception:  # noqa: BLE001 - the switch stays as it was
+            import traceback
+            traceback.print_exc()
+    threading.Thread(target=apply, name='dockline-sign-in', daemon=True).start()
 
 
 def menu_css(look: L.Look, fill=None) -> str:
