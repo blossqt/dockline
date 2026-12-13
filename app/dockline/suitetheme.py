@@ -2746,7 +2746,11 @@ class _Grabber(QObject):
         key, then = self._waiting.pop(token, (None, None))
         self._busy.discard(key)
         if then is not None:
-            then(made)
+            try:
+                then(made)
+            except RuntimeError as error:       # the window it was for was deleted while its shot was
+                if 'already deleted' not in str(error):     # on its way: nothing to give it
+                    raise
 
 
 _grabber_thread = None
@@ -3240,16 +3244,18 @@ def words(painter, rect) -> Words:
            fill.rgba(), dark)
     kept = getattr(window, '_suite_words', None)
     if kept is None or kept[0] != lens.cacheKey():
-        kept = window._suite_words = (lens.cacheKey(), {})
+        kept = window._suite_words = (lens.cacheKey(), {}, [])
     found = kept[1].get(key)
     if found is not None:
         return found
+    if not kept[2]:                         # the glass as an image once, not once for every line on it
+        kept[2].append(lens.toImage())
     dpr = lens.devicePixelRatio()
     part = QRect(round(r.x() * dpr), round(r.y() * dpr), max(1, round(r.width() * dpr)),
                  max(1, round(r.height() * dpr))).intersected(QRect(0, 0, lens.width(), lens.height()))
     if part.isEmpty():
         return Words(c.text, c.dim, c.chip, dark)
-    image = lens.copy(part).toImage().scaled(_WORD_SPOTS, 3, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    image = kept[2][0].copy(part).scaled(_WORD_SPOTS, 3, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
     a = fill.alphaF()
     behind = []
     for y in range(image.height()):

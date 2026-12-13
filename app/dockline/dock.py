@@ -34,6 +34,7 @@ ABOVE_BAR = 8         # px between the bar and a menu or card opened from it
 PEEK_MS = 60          # ms between looks at the pointer (auto-hide), near the edge or with the dock out
 PEEK_FAR_MS = 120     # and while it is tucked away, with the pointer further than PEEK_FAR px from the edge
 PEEK_FAR = 240
+GLASS_AHEAD = 80       # px from the edge where a tucked bar's glass is made ahead of it coming up
 FULL_LOOK_S = 0.5     # s between a docked bar's own looks for a full-screen app on its display
 DEVICE_FRESH_S = 3.0      # seconds a dock trusts its display's Windows name
 ARRIVE_FIRST_MS = 450  # ms a docked bar waits at start for the hidden Windows taskbar to slide away
@@ -143,6 +144,24 @@ def to_logical(rect, g: QRect, physical, ratio: float) -> QRect:
     return QRect(x, y, round((right - left) / ratio), round((bottom - top) / ratio))
 
 
+def usable_area(g: QRect, ratio: float, known, fallback: QRect, edge: str, taskbar_hidden: bool) -> QRect:
+    """The part of a display windows may use, in Qt's pixels: Windows' own work area as it is now
+    (known: the win.monitors() entry for the display), else Qt's (fallback). Qt reads a display's
+    work area once and keeps it, so a taskbar Dockline hid after Qt looked (at sign-in, since 0.5.80
+    starts it straight away) still held its band in Qt's, and the auto-hidden bar rested a taskbar's
+    height above the bottom of a laptop's screen (2026-12-13). With the Windows taskbar hidden by
+    Dockline, the edge the bar sits on is the screen's own, whatever Windows still keeps there."""
+    room = QRect(fallback)
+    if known:
+        room = to_logical(known[1], g, physical_screen(g, ratio, known), ratio)
+    if taskbar_hidden:
+        if edge == 'top':
+            room.setTop(g.top())
+        else:
+            room.setBottom(g.bottom())
+    return room & g if room.intersects(g) else QRect(g)
+
+
 class Dock(QWidget):
     def __init__(self, cfg, testing: bool = False, screen=None, main: bool = True):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint |
@@ -153,6 +172,9 @@ class Dock(QWidget):
         self.setWindowIcon(L.app_icon())
         self.cfg = cfg
         self.testing = testing
+        if not testing:
+            from . import pace
+            pace.install(self)                    # drawn once a frame, however often the pointer moves
         self.main = main                      # the main display's dock: widgets, Settings, the taskbar
         if not testing:
             # The Glass style is the suite's Frosted: the screen behind the bar, blurred (taken and
@@ -439,7 +461,7 @@ class Dock(QWidget):
         if self.autohide():                          # no screen space kept for it, as an auto-hidden taskbar
             if self.appbar is not None:
                 self.appbar.remove()
-            room = screen.availableGeometry()        # above the Windows taskbar when it shows
+            room = self.usable()                     # above the Windows taskbar when it shows
             top = room.top() if self.edge == 'top' else room.bottom() + 1 - thickness
             self.band = QRect(g.left(), top, g.width(), thickness)
             self.resting = self.compact(self.band)
@@ -459,6 +481,24 @@ class Dock(QWidget):
             self.set_sides(self.sides_for(target.width()))
         if target != self.geometry() and not self.sliding and self._fit is None:
             self.setGeometry(target)
+
+    def usable(self) -> QRect:
+        """Its display's usable_area, looked up at most every half a second (the pointer is watched
+        many times a second)."""
+        screen = self.target_screen
+        g, ratio = screen.geometry(), screen.devicePixelRatio()
+        key = (g.getRect(), ratio, self.edge, bool(self.cfg['hide_taskbar']))
+        now = time.monotonic()
+        kept = getattr(self, '_usable', None)
+        if kept and kept[0] == key and now - kept[1] < 0.5:
+            return QRect(kept[2])
+        try:
+            known = next((m for m in win.monitors().values() if m[0][:2] == (g.left(), g.top())), None)
+        except Exception:
+            known = None
+        room = usable_area(g, ratio, known, screen.availableGeometry(), self.edge, bool(self.cfg['hide_taskbar']))
+        self._usable = (key, now, QRect(room))
+        return room
 
     def compact(self, band: QRect) -> QRect:
         """A bar in the middle of the band, as wide as its widgets and apps, at most the band - or,
@@ -705,9 +745,18 @@ class Dock(QWidget):
         away = (self.height() + 2 * L.MARGIN + 6) * (-1 if self.edge == 'top' else 1)
         now = self.y() - rest.y() if self.isVisible() else away
         start, end = (now if not coming or self.isVisible() else away, 0) if coming else (now, away)
-        if coming:
-            self.setGeometry(rest.translated(0, start))
+        if coming and not self.isVisible():
+            # Shown where it rests, then put where the slide starts before it is ever drawn: its glass
+            # is taken (or made ahead: watch_pointer) for where it will rest, not for a spot mostly
+            # off the screen.
+            self._suite_gliding = False
+            self.setGeometry(rest)
             self.show()
+            self.move(rest.x(), rest.y() + start)
+        # Glides: the glass it has is kept and nothing is drawn again as it moves - Windows moves the
+        # picture. Taken again and drawn again for each step, the slide ran at 15-24 frames a second
+        # on the laptop (2026-12-13).
+        self._suite_gliding = True
         self.sliding = True
 
         def step(progress):
@@ -716,6 +765,7 @@ class Dock(QWidget):
         def done():
             self._slide = None
             self.sliding = False
+            self._suite_gliding = False
             if coming:
                 self.place()
                 if self.geometry() != self.resting and not self.resting.isNull():
@@ -898,10 +948,16 @@ class Dock(QWidget):
             # the 17 wakings a second a hidden dock had. Near it, as often as ever.
             far = (pos.y() - g.top()) if self.edge == 'top' else (g.bottom() - pos.y())
             wanted = PEEK_FAR_MS if far > PEEK_FAR else PEEK_MS
+            if far <= GLASS_AHEAD and not self.resting.isNull() \
+                    and time.monotonic() - getattr(self, '_glass_made_at', 0.0) > 0.3:
+                # the pointer nears the edge: its glass made ahead, off the windows' thread, so it
+                # comes up at once rather than first taking the screen behind it (82 ms on the laptop)
+                self._glass_made_at = time.monotonic()
+                theme.prepare_glass(self, self.resting)
             if self.peek.interval() != wanted:
                 self.peek.setInterval(wanted)
             inside = g.left() <= pos.x() <= g.right()
-            room = self.target_screen.availableGeometry()
+            room = self.usable()
             if self.edge == 'top':
                 at_edge = pos.y() <= g.top() or (room.top() > g.top() and abs(pos.y() - room.top()) <= 1)
             else:                                    # the screen's edge, or the Windows taskbar's top
@@ -1301,7 +1357,7 @@ class Dock(QWidget):
         is not from the bar (above False: a preview's window menu, over the previews)."""
         size = menu.sizeHint()
         if above:
-            screen = self.target_screen.availableGeometry() if not self.testing else self.geometry()
+            screen = self.usable() if not self.testing else self.geometry()
             x = max(screen.left() + L.MARGIN, min(where.x() - 12, screen.right() - L.MARGIN - size.width()))
             bar = self.geometry()
             y = bar.bottom() + 1 + ABOVE_BAR if self.edge == 'top' else bar.top() - ABOVE_BAR - size.height()
