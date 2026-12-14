@@ -2136,6 +2136,34 @@ class AIUsageTests(Temp):
         self.assertEqual(costs.estimate(windows, now), {'session': 2.0, 'weekly': 4.0})
         self.assertEqual(costs.read_to[str(log)][0], log.stat().st_size - len('{"partial'))
 
+    def test_plan_rates_price_the_whole_bar(self):
+        """The plan bar counts claude.ai and cloud use too: a point is priced from climbs with Claude Code
+        at work on this PC, a climb with nothing spent here is left out, and the price is kept on disk."""
+        from dockline import ai
+        path = self.folder / 'rates.json'
+        rates = ai.PlanRates(path)
+        now, resets = 1_800_000_000.0, 1_800_010_000.0
+
+        def read(at, used, cost):
+            rates.observe([{'key': 'session', 'used': used, 'resets_at': resets}], {'session': cost}, now + at)
+
+        read(0, 10, 0.0)
+        read(60, 14, 0.0)                     # cloud use: four points, nothing here
+        self.assertIsNone(rates.per_point('session'))
+        read(120, 14, 2.0)                    # Claude Code here: $2 before the bar moves
+        read(180, 15, 3.0)
+        read(240, 17, 3.0)                    # the bar catching up, within RATE_LAG
+        self.assertAlmostEqual(rates.per_point('session'), 1.0)        # $3 over 3 points
+        self.assertEqual(rates.whole([{'key': 'session', 'used': 20, 'resets_at': resets}], {'session': 3.0}),
+                         {'session': 20.0})
+        self.assertEqual(rates.whole([{'key': 'weekly', 'used': 5, 'resets_at': resets}], {'weekly': 3.0}), {})
+        read(2000, 18, 3.0)                   # past RATE_LAG with nothing spent: other use, not counted
+        self.assertAlmostEqual(rates.per_point('session'), 1.0)
+        rates.observe([{'key': 'session', 'used': 0, 'resets_at': resets + 18000}], {'session': 0.0}, now + 2100)
+        self.assertEqual(ai.PlanRates(path).per_point('session'), 1.0)  # kept for the next start
+        self.assertEqual(ai.PlanRates(path).whole([{'key': 'session', 'used': 0}], {'session': 0.0}),
+                         {'session': 0.0})
+
     def test_claude_costs_search_all_folders_only_now_and_then(self):
         """Between full searches for transcripts (every COST_LIST_EVERY), a look finds a new session's
         transcript in the newest folders without walking every folder again."""
@@ -2225,7 +2253,13 @@ class AIUsageTests(Temp):
         lines = widgets._cost_lines({'spend': off, 'estimate': {'session': 15.7382, 'weekly': 1218.7}})
         self.assertEqual(lines, ['Estimated API cost: $15.74 this session, $1,218.70 this week. '
                                  'Claude Code on this PC, at API prices.',
+                                 "claude.ai and cloud sessions aren't in it yet: they're priced once Claude Code "
+                                 'here has moved the bar a few points.',
                                  'Usage credits: Off ($0.00 used this month)'])
+        whole = widgets._cost_lines({'estimate': {'session': 0.0, 'weekly': 1.1612},
+                                     'estimate_whole': {'session': 12.3, 'weekly': 41.0}})
+        self.assertEqual(whole, ['Estimated API cost: about $12.30 this session, $41.00 this week, all Claude use.',
+                                 'From the plan bar, priced by Claude Code on this PC ($0.00 / $1.16 of it).'])
         agy = widgets._cost_lines({'estimate': {'session': 6.6068, 'weekly': 23.4735}, 'estimate_source': 'Antigravity'})
         self.assertEqual(agy, ['Estimated API cost: $6.61 this session, $23.47 this week. '
                                'Antigravity on this PC, at API prices.'])

@@ -952,6 +952,131 @@ def claude_costs(home: Path | None = None) -> ClaudeCosts:
     return _claude_costs[key]
 
 
+# ---------------------------------------------------------------- the whole plan's cost, from its bar
+
+RATE_RUN = 3.0            # plan points a run must climb before it counts: the bar moves in whole points
+RATE_LAG = 180.0          # s a bar may lag the reply that moved it and still count to that run
+RATE_GAP = 900.0          # s between readings past which a run starts again
+RATE_KEEP = 30 * 86400    # s of runs kept to price a point
+RATE_MIN = 3.0            # plan points of runs needed before the bar is priced
+
+
+class PlanRates:
+    """What one point of each plan bar costs at API prices, learned from Claude Code on this PC.
+
+    The bar counts all of the plan's use (claude.ai, the apps, cloud sessions); the transcripts here
+    only this PC's Claude Code. While the bar climbs with Claude Code at work here, the climb and its
+    cost pair into a run; a climb with nothing spent here (other use) ends the run unseen. Any other
+    use at the same time makes a run cheaper per point, so the whole plan's figure errs low.
+    """
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self.last: dict[str, dict] = {}       # window key: last reading
+        self.runs: dict[str, dict] = {}       # window key: the run being built
+        self.samples: dict[str, list] = {}    # window key: [[time, points, dollars], ...]
+        self.lock = threading.Lock()
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        try:
+            data = json.loads(self.path.read_text('utf-8'))
+            for key, rows in (data.get('samples') or {}).items():
+                self.samples[str(key)] = [[float(a), float(b), float(c)] for a, b, c in rows]
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.samples = {}
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            spare = self.path.with_suffix('.tmp')
+            spare.write_text(json.dumps({'samples': self.samples}), 'utf-8')
+            os.replace(spare, self.path)
+        except OSError:
+            pass
+
+    def observe(self, windows: list[dict], local: dict, now: float | None = None) -> None:
+        """One reading: each window's bar (points used) and this PC's cost in it so far."""
+        now = time.time() if now is None else now
+        changed = False
+        with self.lock:
+            for window in windows:
+                key = window.get('key')
+                if key not in local or window.get('used') is None:
+                    continue
+                here = {'used': float(window['used']), 'cost': float(local[key]),
+                        'resets': window.get('resets_at'), 'at': now}
+                before = self.last.get(key)
+                self.last[key] = here
+                same = (before is not None and now - before['at'] <= RATE_GAP
+                        and (before['resets'] is None) == (here['resets'] is None)
+                        and abs((before['resets'] or 0) - (here['resets'] or 0)) < 120)
+                if not same:
+                    self.runs.pop(key, None)
+                    continue
+                climbed, spent = here['used'] - before['used'], here['cost'] - before['cost']
+                if climbed < 0 or spent < -1e-9:
+                    self.runs.pop(key, None)
+                    continue
+                run = self.runs.get(key)
+                if spent > 1e-9:
+                    run = run or {'points': 0.0, 'cost': 0.0, 'spent_at': now}
+                    run['points'] += climbed
+                    run['cost'] += spent
+                    run['spent_at'] = now
+                    self.runs[key] = run
+                elif climbed > 0:
+                    if run is None or now - run['spent_at'] > RATE_LAG:
+                        self.runs.pop(key, None)              # other use: not this PC's
+                        continue
+                    run['points'] += climbed                  # the bar catching up on this PC's replies
+                if run and run['points'] >= RATE_RUN:
+                    self.samples.setdefault(key, []).append([now, run['points'], run['cost']])
+                    self.runs.pop(key, None)
+                    changed = True
+            for key in list(self.samples):
+                kept = [row for row in self.samples[key] if row[0] >= now - RATE_KEEP]
+                if len(kept) != len(self.samples[key]):
+                    self.samples[key] = kept
+                    changed = True
+        if changed:
+            self._save()
+
+    def per_point(self, key: str) -> float | None:
+        """Dollars a point of this bar costs, or None until RATE_MIN points of runs were seen."""
+        with self.lock:
+            rows = self.samples.get(key) or []
+            points = sum(row[1] for row in rows)
+            if points < RATE_MIN:
+                return None
+            return sum(row[2] for row in rows) / points
+
+    def whole(self, windows: list[dict], local: dict) -> dict:
+        """The whole plan's cost in each window priced so far, never less than this PC's."""
+        found = {}
+        for window in windows:
+            key, used = window.get('key'), window.get('used')
+            rate = self.per_point(key) if key in local else None
+            if rate is not None and used is not None:
+                found[key] = round(max(float(local[key]), rate * float(used)), 4)
+        return found
+
+
+_plan_rates: dict[str, PlanRates] = {}
+
+
+def plan_rates(home: Path | None = None) -> PlanRates:
+    path = (folder() / 'ai-plan-rates.json') if home is None else (home / 'dockline-ai-plan-rates.json')
+    key = str(path)
+    if key not in _plan_rates:
+        _plan_rates[key] = PlanRates(path)
+    return _plan_rates[key]
+
+
 # Google's Gemini API prices per million tokens: (input, output, cache read). Longest prefix first.
 GEMINI_PRICES = (
     ('gemini-4-carbon', (4.0, 20.0, 0.20)),
@@ -1357,8 +1482,12 @@ def fetch_claude(home: Path | None = None, opener=_http_json, renew=None) -> dic
     windows = parse_claude_usage(payload)
     if not windows:
         return _empty_state(True, 'No active plan window reported by Claude.')
+    whole = {}
     try:
         estimate = claude_costs(home).estimate(windows)
+        rates = plan_rates(home)
+        rates.observe(windows, estimate)
+        whole = rates.whole(windows, estimate)
     except Exception:                                         # a figure on the card, never a failed reading
         estimate = {}
     return {
@@ -1368,6 +1497,7 @@ def fetch_claude(home: Path | None = None, opener=_http_json, renew=None) -> dic
         'windows': windows,
         'spend': parse_claude_spend(payload),
         'estimate': estimate,
+        'estimate_whole': whole,
         'updated_at': time.time(),
         'error': '',
     }
