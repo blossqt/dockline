@@ -3626,12 +3626,22 @@ def _cost_lines(state: dict) -> list[str]:
     """A service's money lines on the AI card: its usage credits (spent this month, of the limit, or
     off), and what its use in the plan's windows would cost at API prices (Claude Code on this PC)."""
     lines = []
+    names = (('session', 'this session'), ('weekly', 'this week'))
     estimate = state.get('estimate') or {}
-    parts = [f'{_money(estimate[key])} {name}' for key, name in (('session', 'this session'),
-                                                                   ('weekly', 'this week')) if key in estimate]
-    if parts:
+    whole = state.get('estimate_whole') or {}
+    parts = [f'{_money(estimate[key])} {name}' for key, name in names if key in estimate]
+    if whole:
+        # the plan's bar counts claude.ai, the apps and cloud sessions too: priced per point (ai.PlanRates)
+        shown = [f'{_money(whole[key])} {name}' for key, name in names if key in whole]
+        here = [_money(estimate[key]) for key, _name in names if key in whole and key in estimate]
+        lines.append(f'Estimated API cost: about {", ".join(shown)}, all Claude use.')
+        lines.append(f'From the plan bar, priced by Claude Code on this PC ({" / ".join(here)} of it).')
+    elif parts:
         source = state.get('estimate_source') or 'Claude Code'
         lines.append(f'Estimated API cost: {", ".join(parts)}. {source} on this PC, at API prices.')
+        if not state.get('estimate_source'):
+            lines.append("claude.ai and cloud sessions aren't in it yet: they're priced once Claude Code here "
+                         'has moved the bar a few points.')
     spend = state.get('spend')
     if isinstance(spend, dict) and spend.get('used') is not None:
         currency = spend.get('currency') or 'USD'
