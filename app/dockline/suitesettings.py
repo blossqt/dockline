@@ -1028,9 +1028,13 @@ def misaligned(window: QWidget, tolerance: float = 1.0) -> list[tuple[str, str, 
 
     A one-line theme.Label is checked against the widgets of its own parent that sit beside it
     (not above or below), up to 40 px tall, overlapping most of its height; a switch row's name
-    against its switch, unless a line about it makes the two a pair."""
+    against its switch, unless a line about it makes the two a pair (a line named 'name' with
+    a widget named 'about' beside it, as a field's name over its value). A picture (a logo) is
+    measured by the picture, not its label's box, and a line over even part of it is checked:
+    a title with a line under it, centred as a pair on a logo, sat well above it (the user,
+    2026-12-16: "why is the keytap title so high and not centered relative to the logo")."""
     from PySide6.QtCore import QRect
-    from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLineEdit
+    from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLineEdit, QStyle
 
     def thing(w) -> bool:
         if isinstance(w, QLabel) and not isinstance(w, theme.Label):
@@ -1040,12 +1044,23 @@ def misaligned(window: QWidget, tolerance: float = 1.0) -> list[tuple[str, str, 
     def rect(w) -> QRect:
         return QRect(w.mapTo(window, QPoint(0, 0)), w.size())
 
+    def picture(w) -> bool:
+        return isinstance(w, QLabel) and not w.pixmap().isNull()
+
+    def drawn(w) -> QRect:
+        """Where a label draws its picture: a label taller than its logo centres it in its box."""
+        if not picture(w):
+            return rect(w)
+        size = w.pixmap().deviceIndependentSize().toSize()
+        at = QStyle.alignedRect(w.layoutDirection(), w.alignment(), size, w.contentsRect())
+        return at.translated(w.mapTo(window, QPoint(0, 0)))
+
     off = []
     for line in window.findChildren(theme.Label):
         if not line.isVisibleTo(window) or not line.text() or line._rich() or not line._one_line():
             continue
         parent = line.parentWidget()
-        if line.objectName() == 'name' and parent.findChild(QLabel, 'about') is not None:
+        if line.objectName() == 'name' and parent.findChild(QWidget, 'about') is not None:   # a pair
             continue
         at = rect(line)
         top, base = line.letters()
@@ -1056,10 +1071,11 @@ def misaligned(window: QWidget, tolerance: float = 1.0) -> list[tuple[str, str, 
         if line.objectName() == 'name' and box is not None and box.isVisibleTo(window):
             beside.append(box)
         for w in beside:
-            r = rect(w)
+            r = drawn(w)
             if not 8 <= r.height() <= 40 or (r.right() >= at.left() and r.left() <= at.right()):
                 continue
-            if min(r.bottom(), at.bottom()) - max(r.top(), at.top()) < 0.6 * min(r.height(), at.height()):
+            shared = min(r.bottom(), at.bottom()) - max(r.top(), at.top())
+            if shared < (0.3 * at.height() if picture(w) else 0.6 * min(r.height(), at.height())):
                 continue
             gap = middle - (r.top() + r.height() / 2)
             if abs(gap) > tolerance:
