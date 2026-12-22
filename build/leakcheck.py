@@ -41,7 +41,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
-VERSION = 1            # raise it with every change here: clones' installed hooks take the newer copy
+VERSION = 2            # raise it with every change here: clones' installed hooks take the newer copy
 
 HERE = Path(__file__).resolve().parent
 # Run from the repository it is in build\; as an installed hook it is in .git, and git says which checkout.
@@ -89,6 +89,9 @@ FILE_KIND = re.compile(r'(?i)\.(?:log(?:\.\d+)?|dmp|mdmp|har|(?:db|sqlite3?)(?:-
                        r'private-words\.txt)$')
 UNREADABLE = re.compile(r'(?i)\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic|mp4|mov|webm|mkv|wav|mp3|m4a|pdf|'
                         r'zip|7z|rar|gz|tgz|xz|docx?|xlsx?|pptx?)$')
+# Packages are full of others' files that name people (language lists, credits, password lists), so
+# there a listed word this short counts only as a folder or file name. Our own code is checked as text.
+SHORT = 5
 ZERO = '0' * 40
 MOST = 100             # finds looked at in one file
 
@@ -100,21 +103,27 @@ def git(*args, data: bytes | None = None) -> bytes:
     return result.stdout
 
 
+def machine_names() -> list[str]:
+    """This PC's account and its own name; none on a build machine, whose names are nobody's."""
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        return []
+    names = [Path.home().name, socket.gethostname()]
+    try:
+        names.append(getpass.getuser())
+    except (OSError, KeyError, ImportError):
+        pass
+    return [name for name in names if name.lower() not in PLAIN_NAMES]
+
+
 def private_words() -> list[str]:
     """What must never be published from this machine, longest first."""
-    words = []
-    if os.environ.get('GITHUB_ACTIONS') != 'true':             # a build machine's names are nobody's
-        machine = [Path.home().name, socket.gethostname()]
-        try:
-            machine.append(getpass.getuser())
-        except (OSError, KeyError, ImportError):
-            pass
+    words = machine_names()
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
         for scope in ('--global', '--local'):
             found = subprocess.run(['git', '-C', str(ROOT), 'config', scope, 'user.email'],
                                    capture_output=True, text=True).stdout.strip()
             if found and not PLAIN_EMAIL.match(found):
-                machine += [found, found.split('@')[0]]
-        words += [word for word in machine if word.lower() not in PLAIN_NAMES]
+                words += [found, found.split('@')[0]]
         try:
             words += WORDS_FILE.read_text(encoding='utf-8-sig').splitlines()
         except FileNotFoundError:
@@ -137,11 +146,14 @@ def private_words() -> list[str]:
 class Check:
     def __init__(self, words: list[str] | None = None, allowed: str | None = None):
         words = private_words() if words is None else words
-        def any_of(some):
-            forms = [form for word in some for form in (word.encode('utf-8'), word.encode('utf-16-le'))]
-            return re.compile(b'|'.join(re.escape(form) for form in forms), re.I) if forms else None
-        self.private = any_of(words)
-        self.in_binary = any_of([word for word in words if len(word) > 4])     # four letters turn up by chance
+        def forms(some, before=('',)):
+            return [form for word in some for sign in before
+                    for form in ((sign + word).lower().encode('utf-8'), (sign + word).lower().encode('utf-16-le'))]
+        self.private = re.compile(b'|'.join(map(re.escape, forms(words))), re.I) if words else None
+        ours = {name.lower() for name in machine_names()}
+        # Four letters turn up by chance.
+        self.in_binary = forms(word for word in words if len(word) > SHORT or len(word) > 4 and word.lower() in ours) + \
+            forms((word for word in words if 4 < len(word) <= SHORT), ('/', '\\'))
         if allowed is None:
             path = ROOT / ALLOW
             allowed = path.read_text(encoding='utf-8') if path.is_file() else ''
@@ -162,11 +174,15 @@ class Check:
 
         def finds(pattern):
             for match in itertools.islice(pattern.finditer(data), MOST):
-                yield match, where if binary else f'{where}:{data.count(10, 0, match.start()) + 1}'
-        private = self.in_binary if binary else self.private
-        if private:
-            for _, at in finds(private):
-                self.add(at, 'a private word (your account, PC or email name, or one from your list)')
+                yield match, f'{where}:{data.count(10, 0, match.start()) + 1}'
+        private = 'a private word (your account, PC or email name, or one from your list)'
+        if binary:                                             # plain searches: a pattern takes minutes on a package
+            data = data.lower()
+            if any(form in data for form in self.in_binary):
+                self.add(where, private)
+        elif self.private:
+            for _, at in finds(self.private):
+                self.add(at, private)
         if binary or not patterns:
             return
         for pattern in USER_FOLDERS:

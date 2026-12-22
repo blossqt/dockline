@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -130,7 +131,7 @@ class LeakcheckTests(unittest.TestCase):
         self.check('--install')
         path = self.repo / 'build' / 'leakcheck.py'
         text = path.read_text(encoding='utf-8')
-        path.write_text(text.replace('VERSION = 1 ', 'VERSION = 99 '), encoding='utf-8')
+        path.write_text(re.sub(r'(?m)^VERSION = \d+ ', 'VERSION = 99 ', text), encoding='utf-8')
         self.git('commit', '-qam', 'x')
         self.assertIn('VERSION = 99 ', (self.repo / '.git' / 'leakcheck' / 'leakcheck.py').read_text(encoding='utf-8'))
 
@@ -190,6 +191,21 @@ class LeakcheckTests(unittest.TestCase):
         notes = self.folder / 'notes.md'
         notes.write_text(f'Thanks {WORD}')
         self.assertStopped(self.check('--text', notes), 'notes.md:1')
+
+    def test_a_short_word_in_a_package(self):
+        """Others' language lists, credits and password lists hold people's names by chance."""
+        path = self.folder / 'App-1.0.0-win64.zip'
+
+        def package(data, **env):
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('App/some.dll', data)
+            return self.check('--zip', path, LEAK_WORDS='quell', **env)
+        self.assertEqual(package(b'\0 Quell Computers \0' + 'Quell'.encode('utf-16-le')).returncode, 0)
+        for data in (rb'\0 C:\Users\Quell\qt', b'\0' + '/home/quell/'.encode('utf-16-le'), b'\0' + WORD.encode()):
+            self.assertStopped(package(data), 'App/some.dll')
+        self.assertStopped(package(b'\0 Quell Computers', USERNAME='quell', LOGNAME='quell'), 'App/some.dll')   # the account's
+        self.write('a.txt', 'Quell')                            # our own text: anywhere
+        self.assertStopped(self.check(LEAK_WORDS='quell'), 'a.txt:1')
 
     def test_in_ci(self):
         base = self.git('rev-parse', 'HEAD').stdout.strip()
