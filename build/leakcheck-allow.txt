@@ -1,0 +1,4 @@
+# What build/leakcheck.py lets by, one a line. This file is public: ask the owner before adding to it,
+# and never put a private word here.
+sha256:14286fa208377cb656d2a2950cd52dae1ff9d5a51d8836e0d6efd2ab6f88c8c0  # app/dockline/backdrop.jpg: the glass backdrop
+sha256:e1b7f8b4b8dcee716ed216019308e57646c08d76252f0d5ef5c3f14ca9450972  # a made-up token in the tests

@@ -1,0 +1,23 @@
+name: Personal details
+
+# The last net: by the time this runs a push is already public. The hooks (build/leakcheck.py
+# --install) are what stop it beforehand. LEAK_WORDS, a repository secret, may hold private words.
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  leakcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 build/leakcheck.py --github
+        env:
+          LEAK_WORDS: ${{ secrets.LEAK_WORDS }}

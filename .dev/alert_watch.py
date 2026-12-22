@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QWidget              # noqa: E402
 
 from dockline.notices import Notices                             # noqa: E402
 
-STORE = r'C:\Users\me\AppData\Local\Microsoft\Windows\Notifications\wpndatabase.db'
+STORE = os.path.expandvars(r'%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db')
 u, k = ctypes.windll.user32, ctypes.windll.kernel32
 app = QApplication([])
 start = time.perf_counter()

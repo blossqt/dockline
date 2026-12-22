@@ -16,7 +16,8 @@ build\release.json says which app this is and where its releases go:
 
 What it does:
 
-  1. Checks the work is committed and pushed, and that the version in
+  1. Checks nothing personal would be published (leakcheck.py: the files, the
+     notes and, once built, the zip), the work is committed and pushed, and that the version in
      app\<app>\__init__.py is newer than the latest release.
   2. Builds the app (build_app.ps1, which ends by starting the exe with
      --self-test), and checks the exe carries that version and says so.
@@ -197,6 +198,12 @@ def require_shared_files_current() -> None:
              '--sync, commit, then release:\n   ' + '\n   '.join(mine))
 
 
+def leakcheck(*args) -> None:
+    """build\\leakcheck.py: a release is public for good, so nothing personal may be in it."""
+    if subprocess.run([sys.executable, str(HERE / 'leakcheck.py'), *map(str, args)], cwd=ROOT).returncode != 0:
+        fail('personal details would have been published - see above')
+
+
 def require_clean_and_pushed() -> str:
     if run('git', 'status', '--porcelain').stdout.strip():
         fail('there are uncommitted changes - commit them first, so the release is exactly a '
@@ -331,6 +338,12 @@ def main() -> int:
         fail('say what is new: --notes "..." or --notes-file notes.md')
     GH = find_gh()
     require_shared_files_current()
+    leakcheck('--install')
+    leakcheck()
+    with tempfile.TemporaryDirectory() as folder:
+        said = Path(folder) / 'release-notes.md'
+        said.write_text(notes, encoding='utf-8')
+        leakcheck('--text', said)
     head = require_clean_and_pushed()
     previous = latest_published(config['repo'])
     if previous and not (parse_version(version) or ()) > (parse_version(previous) or ()):
@@ -340,6 +353,8 @@ def main() -> int:
         + (f' (latest: {previous})' if previous else ' (its first release)'))
 
     archive = build(config, version, head, rebuild=not args.no_build)
+    say('checking the package for personal details')
+    leakcheck('--zip', archive)
     files = sign(config, version, notes.strip(), archive, secret)
     for path in files:
         print(f'   {path.name}  ({path.stat().st_size / 1e6:.1f} MB)' if path.stat().st_size > 1e6
