@@ -1835,7 +1835,7 @@ class WindowsTests(unittest.TestCase):
             self.assertEqual(presses, [(win.VK_ESCAPE,)])
 
     def test_maximised_window_is_not_full_screen(self):
-        # Worked out from the window and display alone: the real foreground window (a game H was
+        # Worked out from the window and display alone: the real foreground window (a game the user was
         # playing) once decided this test.
         whole, free, docked = (0, 0, 1920, 1080), (0, 0, 1920, 1080), (0, 0, 1920, 1028)
         bare, titled = 0x16000000, 0x16CF0000                 # WS_POPUP-like; WS_OVERLAPPEDWINDOW

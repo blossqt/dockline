@@ -1,6 +1,6 @@
 """Dockline's own windows drawn at the scale Windows gives the display they show on.
 
-A display turned off and on again (H's main monitor, 2026-12-12) moves windows between displays
+A display turned off and on again (a main monitor, 2026-12-12) moves windows between displays
 of different scales (100% and 125% on the test PC) while Dockline keeps running. Qt can then keep a
 window's old scale - Keytap's long-lived pop-up came out zoomed that way (keytap#22) - so a pop-up
 window is checked as it is shown, and made afresh when Qt's scale and Windows' differ."""

@@ -2,7 +2,7 @@
 
 When a timer widget's time is up it calls ring(): a ringtone plays on a loop and a card comes up
 by the widget, glass like its other cards, saying what ended and offering what comes next (the
-Pomodoro's next phase, the timer's "Again"). Two steps, as H asked (2026-12-07): a click on the
+Pomodoro's next phase, the timer's "Again"). Two steps, as the user asked (2026-12-07): a click on the
 card (or on the ringing widget) stops the ringing, and the card stays; nothing goes on until one
 of its buttons is pressed, which closes it and does what it says. Clicking elsewhere does not close
 it. Several can ring at once (the timer and the Pomodoro ending together): one sound plays while
