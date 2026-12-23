@@ -22,11 +22,13 @@ What it does:
   2. Builds the app (build_app.ps1, which ends by starting the exe with
      --self-test), and checks the exe carries that version and says so.
   3. Zips dist\<App> as <App>-<version>-win64.zip, holding one folder, <App>\.
-  4. Writes latest.json - the version, and the zip's name, size and SHA-256 -
-     signs it with the app's key, and checks the signature verifies.
+  4. Lists the zip's files (<zip>.files.json: each one's size, SHA-256 and place in
+     the zip), so an update can fetch only those that changed. Writes latest.json - the
+     version, and the zip's and the list's names, sizes and SHA-256 - signs it with the
+     app's key, and checks the signature verifies.
   5. Shows what it will publish, asks (unless --yes), and creates the release:
-     tag v<version> on this commit, with the zip, its .sha256, latest.json and
-     latest.json.sig.
+     tag v<version> on this commit, with the zip, its .sha256 and .files.json,
+     latest.json and latest.json.sig.
 
 The signing key is ~\.<app>\release\update-signing.key. BACK IT UP. Hanami
 installs and updates only releases signed with it: lose it and no copy can be
@@ -297,12 +299,38 @@ def digest(path: Path) -> tuple[int, str]:
     return size, sha.hexdigest()
 
 
+def list_files(archive: Path) -> Path:
+    """What is in the zip, and where: each file's name in the install, size and SHA-256, and where
+    its packed bytes begin in the zip and how many they are. Hanami (parts.py) fetches those of the
+    files that changed, and copies the rest from the version already installed."""
+    files = []
+    with zipfile.ZipFile(archive) as zf, archive.open('rb') as raw:
+        for entry in zf.infolist():
+            if entry.is_dir():
+                continue
+            raw.seek(entry.header_offset)
+            header = raw.read(30)
+            start = entry.header_offset + 30 + int.from_bytes(header[26:28], 'little') \
+                + int.from_bytes(header[28:30], 'little')
+            files.append({'name': entry.filename.split('/', 1)[1], 'size': entry.file_size,
+                          'sha256': hashlib.sha256(zf.read(entry)).hexdigest(), 'at': start,
+                          'packed': entry.compress_size, 'deflated': entry.compress_type == zipfile.ZIP_DEFLATED})
+    path = archive.with_name(archive.name + '.files.json')
+    path.write_text(json.dumps({'schema': SCHEMA, 'files': files}, separators=(',', ':')) + '\n',
+                    encoding='utf-8', newline='\n')
+    return path
+
+
 def sign(config: dict, version: str, notes: str, archive: Path, secret: str) -> list[Path]:
     """latest.json and its signature - checked the way Hanami checks them."""
     size, sha = digest(archive)
+    listing = list_files(archive)
+    listing_size, listing_sha = digest(listing)
     body = {'schema': SCHEMA, 'app': config['app'], 'version': version,
             'published_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'notes': notes,
-            'desktop': {'file': archive.name, 'size': size, 'sha256': sha}, 'android': None}
+            'desktop': {'file': archive.name, 'size': size, 'sha256': sha,
+                        'files': {'file': listing.name, 'size': listing_size, 'sha256': listing_sha}},
+            'android': None}
     manifest = (json.dumps(body, indent=2) + '\n').encode('utf-8')
     signature = base64.b64encode(ed25519.sign(bytes.fromhex(secret), manifest))
     if not ed25519.verify(bytes.fromhex(config['public_key']), manifest, base64.b64decode(signature)):
@@ -312,7 +340,7 @@ def sign(config: dict, version: str, notes: str, archive: Path, secret: str) -> 
     signature_path.write_bytes(signature + b'\n')
     checksum = archive.with_name(archive.name + '.sha256')
     checksum.write_text(f'{sha}  {archive.name}\n', encoding='ascii')
-    return [archive, checksum, manifest_path, signature_path]
+    return [archive, checksum, listing, manifest_path, signature_path]
 
 
 # --------------------------------------------------------------------- main
