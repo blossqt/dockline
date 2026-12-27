@@ -22,12 +22,13 @@ What it does:
   2. Builds the app (build_app.ps1, which ends by starting the exe with
      --self-test), and checks the exe carries that version and says so.
   3. Zips dist\<App> as <App>-<version>-win64.zip, holding one folder, <App>\.
-  4. Lists the zip's files (<zip>.files.json: each one's size, SHA-256 and place in
+     Desktop apps package that local archive inside Setup. Only the installer is published.
+  4. Lists the package's files (<zip>.files.json: each one's size, SHA-256 and place in
      the zip), so an update can fetch only those that changed. Writes latest.json - the
      version, and the zip's and the list's names, sizes and SHA-256 - signs it with the
      app's key, and checks the signature verifies.
   5. Shows what it will publish, asks (unless --yes), and creates the release:
-     tag v<version> on this commit, with the zip, its .sha256 and .files.json,
+     tag v<version> on this commit, with Setup (or the module archive), its .files.json,
      latest.json and latest.json.sig.
 
 The signing key is ~\.<app>\release\update-signing.key. BACK IT UP. Hanami
@@ -383,7 +384,12 @@ def main() -> int:
     archive = build(config, version, head, rebuild=not args.no_build)
     say('checking the package for personal details')
     leakcheck('--zip', archive)
+    if config['app'] != 'HanamiVoice':  # Voice is an internal module without its own setup
+        from setup_payload import installer_for
+        archive = installer_for(config['app'], config['repo'], version, archive)
     files = sign(config, version, notes.strip(), archive, secret)
+    if archive.suffix == '.exe':
+        files = [path for path in files if path.suffix != '.sha256']  # SHA-256 is in the signed manifest
     for path in files:
         print(f'   {path.name}  ({path.stat().st_size / 1e6:.1f} MB)' if path.stat().st_size > 1e6
               else f'   {path.name}')
