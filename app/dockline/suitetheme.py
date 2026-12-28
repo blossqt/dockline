@@ -45,6 +45,7 @@ the look and Windows' light or dark as they change.
 
 from __future__ import annotations
 
+import collections
 import ctypes
 import re
 import itertools
@@ -56,26 +57,29 @@ import sys
 import threading
 import time
 import weakref
+from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass, replace
+from functools import wraps
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation,
                             QRect, QRectF, QSize, QSizeF, Qt, QSequentialAnimationGroup, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QGuiApplication, QImage, QImageIOHandler, QImageReader, QLinearGradient,
                            QFontMetricsF, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion,
-                           QTextLayout)
-from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox,
+                           QTextLayout, QTransform)
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QAbstractSpinBox, QApplication, QCheckBox,
+                               QComboBox, QSlider,
                                QDialog, QFrame, QGraphicsEffect, QLabel,
                                QGraphicsOpacityEffect, QLineEdit, QMainWindow, QMenuBar, QProgressBar, QProxyStyle,
                                QPushButton, QStackedWidget, QStatusBar, QStyle, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
-__all__ = ['ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install', 'Colors', 'is_dark', 'veil',
-           'colors', 'ink', 'Words', 'words', 'draw_words', 'colors_at', 'font', 'serif', 'paint_shadow', 'card_style', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
+__all__ = ['ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install', 'Colors', 'is_dark', 'mode_of', 'in_mode', 'FLOWER_READ', 'veil',
+           'colors', 'ink', 'Words', 'words', 'draw_words', 'colors_at', 'font', 'serif', 'paint_shadow', 'card_style', 'primary_ink', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
            'glass_on', 'frost', 'paint_glass', 'css', 'fade_in', 'LOOKS', 'look',
            'glass_clear', 'CLEAR_DEFAULT', 'CLEAR_FORMER_MOST',
-           'motion_on', 'motion_chosen', 'set_motion', 'MODES', 'mode', 'set_mode', 'app_mode', 'restyle',
-           'on_restyle', 'light_up', 'BACKDROP_OPACITY', 'fade_out', 'stagger_in', 'GAME_DOWNLOADS',
-           'game_quiet_chosen', 'set_game_quiet', 'game_downloads', 'set_game_downloads', 'game_in_front',
+           'motion_on', 'forget_retired_choices', 'MODES', 'mode', 'set_mode', 'app_mode', 'restyle',
+           'on_restyle', 'light_up', 'BACKDROP_OPACITY', 'fade_out', 'stagger_in',
+           'game_downloads', 'game_in_front',
            'quiet_now', 'on_game', 'prepare_glass', 'frame_interval', 'animate', 'stop_animation', 'leave', 'walled', 'closes_on_escape', 'ESCAPE_CLOSES', 'TYPE', 'SPACE', 'QUICK', 'STEADY', 'GENTLE', 'text', 'Label', 'Pages', 'Rolling', 'rise', 'baseline', 'line_rect', 'draw_line']
 
 ACCENT = '#ffd1dc'         # the suite's blossom pink: buttons, ticks, highlights
@@ -174,6 +178,14 @@ class SuiteStyle(QProxyStyle):
 
     def polish(self, target):
         out = super().polish(target)
+        if isinstance(target, _WHEEL_VALUES):
+            target.installEventFilter(_wheels())
+        if isinstance(target, QAbstractScrollArea):
+            # Listen only on viewports and value controls, not every widget in the app.
+            try:
+                target.viewport().installEventFilter(_wheels())
+            except RuntimeError:                # one being put together or taken apart
+                pass
         if isinstance(target, QWidget) and target.inherits('QComboBoxPrivateContainer'):
             target.installEventFilter(_popups())    # a box's list of choices: solid, see _Popups
             _make_solid(target)
@@ -210,10 +222,11 @@ class SuiteStyle(QProxyStyle):
         painter.setRenderHint(QPainter.Antialiasing)
         if not state & QStyle.State_Enabled:
             painter.setOpacity(0.45)
-        if _switches(widget):
-            self._pill_switch(option, painter, float(step))
-        else:
-            self._box(option, painter, float(step), partly)
+        with mode_of(widget):
+            if _switches(widget):
+                self._pill_switch(option, painter, float(step))
+            else:
+                self._box(option, painter, float(step), partly)
         painter.restore()
 
     def _pill_switch(self, option, painter, step):
@@ -327,7 +340,6 @@ def install(app) -> None:
     _watch.start()
     _honour_timers()
     _frame_rate()
-    app.installEventFilter(_wheels())
     _ui_effects()
     on_restyle(_ui_effects)
     app.screenAdded.connect(_screen_added)
@@ -392,6 +404,7 @@ def _rest_tick(app, now: float | None = None) -> bool:
     if _rest_state['trimmed'] and now - _rest_state['trimmed'] < _REST_AGAIN:
         return False
     _rest_state['trimmed'] = now
+    forget_shadows()
     give_back_memory()
     return True
 
@@ -535,8 +548,82 @@ class Colors:
 
 
 def is_dark() -> bool:
+    """Whether things are drawn dark: as Windows is, or inside mode_of() as that window is."""
+    return _system_dark() if _mode_now is None else _mode_now
+
+
+def _system_dark() -> bool:
     app = QGuiApplication.instance()
     return app is not None and app.styleHints().colorScheme() == Qt.ColorScheme.Dark
+
+
+_mode_now: bool | None = None       # the mode of the window being drawn or styled (mode_of)
+
+
+@contextmanager
+def mode_of(widget):
+    """Within it, is_dark(), and so colors() and the style sheets, are those of the widget's window: a
+    frost(own_mode=True) pop-up is light or dark by what is behind it, whatever Windows is in.
+    Paint such a window, and anything on it, inside this."""
+    global _mode_now
+    window = widget.window() if isinstance(widget, QWidget) else None
+    dark = getattr(window, '_suite_dark', None) if window is not None else None
+    before, _mode_now = _mode_now, _mode_now if dark is None else dark
+    try:
+        yield
+    finally:
+        _mode_now = before
+
+
+def in_mode(paint):
+    """A widget's paintEvent (or any method of its), run inside its own mode_of()."""
+    @wraps(paint)
+    def run(self, *args, **kwargs):
+        with mode_of(self):
+            return paint(self, *args, **kwargs)
+    return run
+
+
+_GO_DARK, _GO_LIGHT, _MODE_STAYS = 0.45, 0.55, 0.05   # how bright what is behind is, and the change that flips it back
+
+
+def _mode_over(mean: float, system: bool, now: bool | None) -> bool:
+    """Whether a pop-up over something this bright (0 to 1) is dark: Windows' own mode, unless what is
+    behind is plainly the other; and no flicker between them where it is near the line."""
+    line = _GO_LIGHT if system else _GO_DARK
+    if now is not None:
+        line += _MODE_STAYS if now else -_MODE_STAYS
+    return mean < line
+
+
+def _choose_mode(window: QWidget) -> None:
+    """Turn an own_mode window light or dark by its latest shot of what is behind it."""
+    tone = getattr(window, '_suite_tone', None)
+    if not window.property(_OWN_MODE) or tone is None:
+        return
+    now = getattr(window, '_suite_dark', None)
+    dark = _mode_over(tone[0], _system_dark(), now)
+    window._suite_dark = dark
+    if dark != (_system_dark() if now is None else now):
+        _remode(window)
+
+
+def _remode(window: QWidget) -> None:
+    """An own_mode window went light or dark: its style sheets are made again, and it is told
+    (mode_changed(), if it has one: for icons it had coloured)."""
+    for widget in list(_restyled):
+        try:
+            if widget.window() is window:
+                _restyle_now(widget)
+        except RuntimeError:                                # gone
+            _restyled.discard(widget)
+    changed = getattr(window, 'mode_changed', None)
+    if changed is not None:
+        with mode_of(window):
+            changed()
+    window.update()
+    for child in window.findChildren(QWidget):
+        child.update()
 
 
 def colors() -> Colors:
@@ -595,6 +682,8 @@ def _acrylic_like() -> QColor:
 WALL_SHARE = 0.5          # how far the glass's tint leans to the wallpaper's hue, at its own lightness
 _wall: QColor | None = None
 _wall_seen: tuple = ()
+_wall_asked = 0                 # counts the wallpapers looked at: only the newest's colour is taken
+_wall_reader = None
 
 
 def walled(color: QColor) -> QColor:
@@ -845,7 +934,7 @@ def _engine_wallpaper() -> str:
 def _look_at_wall() -> None:
     """Take the wallpaper's colour again if its picture changed: every minute, never while a game
     is in front, and only on real screens. A change repaints the glass."""
-    global _wall, _wall_seen
+    global _wall_seen, _wall_asked, _wall_reader
     if QGuiApplication.platformName() != 'windows' or os.environ.get('SUITE_WALL') == '0' or quiet_now():
         return
     path = _wallpaper()
@@ -859,14 +948,52 @@ def _look_at_wall() -> None:
     _wall_seen = seen
     if not first:
         _refresh_kept_clear()
-    color = None
-    if path:
-        picture = QImage(path)
-        if not picture.isNull():
-            color = QColor(picture.scaled(1, 1, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).pixel(0, 0))
-    else:
+    _wall_asked += 1
+    if not path:
         bgr = ctypes.windll.user32.GetSysColor(1)        # COLOR_DESKTOP, a plain colour
-        color = QColor(bgr & 0xFF, (bgr >> 8) & 0xFF, (bgr >> 16) & 0xFF)
+        _set_wall(_wall_asked, QColor(bgr & 0xFF, (bgr >> 8) & 0xFF, (bgr >> 16) & 0xFF))
+        return
+    # Read on a thread of its own: decoding a big photo on the windows' thread was a stutter.
+    if _wall_reader is None:
+        _wall_reader = _WallReader()
+    threading.Thread(target=_wall_reader.read, args=(_wall_asked, path), name='suite-wall', daemon=True).start()
+
+
+def _wall_colour(path: str) -> QColor | None:
+    """A picture's average colour, or None if it can't be read. Off the windows' thread: images only.
+    Read small - a JPEG is then decoded small too; other formats are read whole, then shrunk."""
+    reader = QImageReader(path)
+    reader.setScaledSize(QSize(64, 64))
+    picture = reader.read()
+    if picture.isNull():
+        return None
+    return QColor(picture.scaled(1, 1, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).pixel(0, 0))
+
+
+class _WallReader(QObject):
+    """Hands a wallpaper's colour from the thread that read it to the windows' thread."""
+
+    _done = Signal(int, object)
+
+    def __init__(self):
+        super().__init__()
+        self._done.connect(_set_wall)
+
+    def read(self, asked: int, path: str) -> None:
+        try:
+            colour = _wall_colour(path)
+        except Exception:  # noqa: BLE001 - no colour, then
+            colour = None
+        try:
+            self._done.emit(asked, colour)
+        except RuntimeError:            # the app is closing
+            pass
+
+
+def _set_wall(asked: int, color: QColor | None) -> None:
+    global _wall
+    if asked != _wall_asked:
+        return                          # a newer wallpaper's answer is on its way, or in already
     if color != _wall:
         _wall = color
         _suite_changed()
@@ -1109,6 +1236,17 @@ class Label(QLabel):
             return min(max(0, math.floor(room.height() - ink_h)), max(0, round(base - metrics.ascent()) + top - room.top()))
         return spare // 2 if self.alignment() & Qt.AlignVCenter else spare if self.alignment() & Qt.AlignBottom else 0
 
+    def _down_kept(self) -> int:
+        """_down for painting, measured once for each text, font and size. Measuring a label whose
+        text can be selected makes Qt ask for another paint, so measuring in every paint repainted
+        it without end, at most of a processor core (Grabbit's settings, 2026-12-23)."""
+        room = self.contentsRect()
+        key = (self.text(), self.font().key(), self.devicePixelRatioF(), room.getRect(), self.width(),
+               int(self.alignment()), self.wordWrap())
+        if self.__dict__.get('_down_key') != key:
+            self._down_at, self._down_key = self._down(), key
+        return self._down_at
+
     def centring_height(self) -> int:
         """The least height in which a one-line label's letters can be centred (baseline()) with
         its descenders still inside: as far below the letters as they hang under the baseline."""
@@ -1136,7 +1274,7 @@ class Label(QLabel):
         if not (top or bottom):
             return super().paintEvent(event)
         painter = QPainter(self)
-        room = self.contentsRect().adjusted(0, self._down() - top, 0, bottom)
+        room = self.contentsRect().adjusted(0, self._down_kept() - top, 0, bottom)
         flags = int(self.alignment() & ~Qt.AlignVertical_Mask) | int(Qt.AlignTop)
         if self.wordWrap():
             flags |= int(Qt.TextWordWrap)
@@ -1208,7 +1346,57 @@ def serif(point_size: float) -> QFont:
 
 
 def paint_shadow(painter, rect, radius: float, depth: int, color: QColor) -> None:
-    """A soft shadow, as rings of fading rounded rectangles around rect."""
+    """A soft shadow, as rings of fading rounded rectangles around rect - drawn once into a picture
+    and kept (_SHADOWS), as the same shadow is asked for every frame: the edge panel's app buttons
+    drew their six rings each, every frame of its slide, a quarter of its windows' thread's time on
+    a laptop (2026-12-20). Drawn as before where a picture can't stand in for it exactly: a
+    turned or sheared painter, or one drawing faint (the rings' overlaps add up otherwise)."""
+    t = painter.deviceTransform()
+    scale = t.m11()
+    if t.type().value > QTransform.TransformationType.TxScale.value or scale <= 0 or abs(t.m22() - scale) > 1e-6 or painter.opacity() < 1.0 or depth <= 0:
+        _draw_shadow(painter, rect, radius, depth, color)
+        return
+    box = t.mapRect(QRectF(rect))                   # in the device's pixels
+    left, top = math.floor(box.x()), math.floor(box.y())
+    fx, fy = round((box.x() - left) * 16) / 16, round((box.y() - top) * 16) / 16
+    pad = math.ceil((depth + 3) * scale)            # the rings reach depth out, and 2 lower
+    smooth = painter.testRenderHint(QPainter.Antialiasing)
+    key = (round(box.width() * 16), round(box.height() * 16), round(radius * 64), depth, round(scale * 1000),
+           color.rgba(), fx, fy, smooth)
+    picture = _SHADOWS.pop(key, None)
+    if picture is None:
+        picture = QPixmap(math.ceil(box.width() + fx) + 2 * pad + 1, math.ceil(box.height() + fy) + 2 * pad + 1)
+        picture.fill(Qt.transparent)
+        p = QPainter(picture)
+        p.setRenderHint(QPainter.Antialiasing, smooth)
+        p.scale(scale, scale)
+        _draw_shadow(p, QRectF((pad + fx) / scale, (pad + fy) / scale, box.width() / scale, box.height() / scale),
+                     radius, depth, color)
+        p.end()
+        picture.setDevicePixelRatio(scale)
+        global _shadow_bytes
+        _shadow_bytes += picture.width() * picture.height() * 4
+        while _SHADOWS and _shadow_bytes > _SHADOWS_MOST:
+            _, old = _SHADOWS.popitem(last=False)
+            _shadow_bytes -= old.width() * old.height() * 4
+    _SHADOWS[key] = picture                         # the newest last: the oldest go first
+    inverse, _ = t.inverted()
+    painter.drawPixmap(inverse.map(QPointF(left - pad, top - pad)), picture)
+
+
+_SHADOWS: 'collections.OrderedDict[tuple, QPixmap]' = collections.OrderedDict()
+_SHADOWS_MOST = 4 << 20        # bytes of kept shadows; past this the longest unused go
+_shadow_bytes = 0
+
+
+def forget_shadows() -> None:
+    """Let go of the kept shadow pictures (they are drawn again as asked for)."""
+    global _shadow_bytes
+    _SHADOWS.clear()
+    _shadow_bytes = 0
+
+
+def _draw_shadow(painter, rect, radius: float, depth: int, color: QColor) -> None:
     painter.save()
     painter.setPen(Qt.NoPen)
     for i in range(depth, 0, -1):
@@ -1249,54 +1437,53 @@ def paint_glass(painter, rect, radius: float = GLASS_RADIUS, fill: QColor | None
     painter.restore()
 
 
+def primary_ink() -> str:
+    """Foreground for icons and labels on the primary button fill."""
+    return '#701836' if is_dark() else '#ffffff'
+
+
 def card_style() -> str:
-    """Stylesheet for the inputs and buttons that sit on a card: glassy, lit from above. Set it with
+    """Stylesheet for the inputs and buttons that sit on a card: with soft fills and a distinct primary action. Set it with
     restyle(), so it follows light or dark."""
     c = colors()
     text, dim, chip, border = c.text.name(), c.dim.name(), css(c.chip), css(c.border)
     edge = c.edge.name()
     dark = is_dark()
-    shine = css(QColor(255, 255, 255, 26 if dark else 170))
-    # 21st.dev's Texture Button: a darker ring, a bright line along the top, and a face shading
-    # down from light - lifted, as if it could be pressed in.
-    ring, ring_low = (css(QColor(255, 255, 255, 30)), css(QColor(0, 0, 0, 90))) if dark else \
-        (css(QColor(0, 0, 0, 34)), css(QColor(0, 0, 0, 58)))
-    face_top, face_low = (css(QColor(255, 255, 255, 30)), css(QColor(255, 255, 255, 10))) if dark else \
-        (css(QColor(255, 255, 255, 150)), css(QColor(236, 236, 240, 90)))
+    face = '#413943' if dark else '#f1edf1'
+    hover = '#55434f' if dark else '#f9dfe8'
+    down = '#64364d' if dark else '#f6c9d8'
+    focus = ACCENT if dark else ROSE
+    action, label = (ACCENT if dark else ROSE), primary_ink()
+    action_hover = '#ffe5eb' if dark else '#aa194d'
+    action_down = '#f7b1c6' if dark else '#901341'
     controls = f"""
         QLineEdit {{
-            color: {text}; background: {chip}; border: 1px solid {border};
+            color: {text}; placeholder-text-color: {dim}; background: {chip}; border: 1px solid {border};
             border-radius: 8px; padding: 7px 10px; selection-background-color: {ACCENT};
             selection-color: {ON_ACCENT};
         }}
         QLineEdit:focus {{ border: 1px solid {edge}; }}
         QPushButton {{
-            color: {text}; border: 1px solid {ring}; border-bottom-color: {ring_low};
-            background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {shine}, stop:0.08 {face_top},
-                                        stop:1 {face_low});
-            border-radius: 10px; padding: 6px 16px;
+            color: {text}; background: {face}; border: 1px solid transparent;
+            border-radius: 14px; padding: 6px 16px;
         }}
-        QPushButton:hover {{
-            border-color: {edge};
-            background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {shine}, stop:0.08 {face_low},
-                                        stop:1 {face_top});
-        }}
-        QPushButton:pressed {{ background: {face_low}; }}
+        QPushButton:hover {{ background: {hover}; }}
+        QPushButton:pressed {{ background: {down}; }}
         QPushButton[role="primary"] {{
-            color: {ON_ACCENT}; border: 1px solid {edge}; border-bottom-color: {ROSE}; font-weight: 600;
-            background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #fff8fa, stop:0.08 #ffe4eb, stop:1 #ffc2d1);
+            background: {action}; color: {label}; font-weight: 600;
         }}
-        QPushButton[role="primary"]:hover {{
-            background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #fff6f9, stop:0.5 {ACCENT_HOVER},
-                                        stop:1 #ffd3de);
+        QPushButton[role="primary"]:hover {{ background: {action_hover}; }}
+        QPushButton[role="primary"]:pressed {{ background: {action_down}; }}
+        QPushButton:checked {{ color: #701836; background: {ACCENT}; font-weight: 600; }}
+        QPushButton:disabled, QPushButton[role="primary"]:disabled {{
+            background: {chip}; color: {dim}; border-color: {border};
         }}
-        QPushButton[role="primary"]:pressed {{ background: {ACCENT}; }}
-        QPushButton:checked {{ color: {ON_ACCENT}; background: {ACCENT}; border: 1px solid {edge}; font-weight: 600; }}
-        QPushButton:disabled {{ color: {dim}; }}
-        QPushButton[role="primary"]:disabled {{ color: {ON_ACCENT}; background: {chip}; border: 1px solid {border}; }}
         QToolButton {{ color: {dim}; background: transparent; border: 1px solid transparent;
-                       border-radius: 8px; padding: 0px 8px 2px 8px; }}
-        QToolButton:hover {{ color: {text}; border: 1px solid {edge}; }}
+                       border-radius: 10px; padding: 0px 8px 2px 8px; }}
+        QToolButton:hover {{ color: {text}; background: {hover}; }}
+        QToolButton:pressed {{ background: {down}; }}
+        QPushButton:focus, QToolButton:focus {{ border-color: {focus}; }}
+        QPushButton[role="primary"]:focus {{ border-color: {text}; }}
     """
     return f"""
         QLabel {{ color: {text}; background: transparent; }}
@@ -1353,6 +1540,7 @@ _glass: bool | None = None
 _TICK = '_suite_tick'          # a check box's step through its animation, 0 to 1
 _FROSTED = '_suite_frosted'
 _OWN_WORDS = '_suite_own_words'      # frost(own_words=True): words(), not the tint, keep it readable
+_OWN_MODE = '_suite_own_mode'        # frost(own_mode=True): light or dark by what is behind it
 _KEPT_CLEAR = '_suite_kept_clear'    # frost(kept_clear=True): no window ever goes behind it
 
 
@@ -1478,24 +1666,17 @@ def _clear_scaled(base: float, lift: float = 0.0, most: float = 255.0) -> int:
 
 
 def motion_on() -> bool:
-    """Whether the suite animates: unless turned off in Hanami (motion_chosen()), or in Windows
-    (Settings > Accessibility > Visual effects > Animation effects)."""
+    """Whether the suite animates: always, unless Windows' animation effects are off (Settings >
+    Accessibility > Visual effects). Hanami's own Animations switch was removed on 2026-12-18."""
     global _motion
     if _motion is None:
         _motion = _read_motion()
     return _motion
 
 
-def motion_chosen() -> bool:
-    """Animations as chosen in Hanami, whatever Windows says."""
+def _read_motion() -> bool:
     if os.environ.get('SUITE_MOTION') in ('0', '1'):
         return os.environ['SUITE_MOTION'] == '1'
-    return _suite_value('Motion') != 0
-
-
-def _read_motion() -> bool:
-    if not motion_chosen():
-        return False
     if sys.platform == 'win32':
         on = wintypes.BOOL(1)
         if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0) and not on.value:
@@ -1503,11 +1684,25 @@ def _read_motion() -> bool:
     return True
 
 
-def set_motion(on: bool) -> None:
-    """Turn the suite's animations on or off (Hanami's settings do), for every app within seconds."""
-    import winreg
-    _set_suite_value('Motion', winreg.REG_DWORD, 1 if on else 0)
-    _look_changed()
+# Choices Hanami's settings no longer offer (2026-12-18): the Animations switch and the Games page.
+# Copies of this file from before still read them, so Hanami takes them away (forget_retired_choices)
+# and those copies fall back to the same: animations on, quiet for games, Grabbit slowing down.
+_RETIRED = ('Motion', 'GameQuiet', 'GameDownloads')
+
+
+def forget_retired_choices() -> None:
+    """Take away what was chosen in settings that are gone, so every copy of the suite does as is
+    now fixed (Hanami does, as it starts)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _LOOK_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            for name in _RETIRED:
+                try:
+                    winreg.DeleteValue(key, name)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def mode() -> str:
@@ -1602,13 +1797,12 @@ def _look_changed() -> None:
 
 # --------------------------------------------------------------------------- games
 #
-# While a full-screen game is in front, the suite keeps out of its way, unless that is turned off
-# in Hanami: the glass stops looking at the screen, Hanami holds notifications back until the game
-# is left, and Grabbit slows or pauses its downloads (game_downloads()). A game is a program Windows
-# knows as one - those Game Bar has recognised, listed under GameConfigStore - whose window fills
-# its screen, borderless or exclusive.
+# While a full-screen game is in front, the suite keeps out of its way: the glass stops looking at
+# the screen, Hanami holds notifications back until the game is left, and Grabbit slows its downloads
+# (game_downloads()). This is always so since 2026-12-18 (Hanami's Games page was removed). A game is
+# a program Windows knows as one - those Game Bar has recognised, listed under GameConfigStore -
+# whose window fills its screen, borderless or exclusive.
 
-GAME_DOWNLOADS = {'slow': 'Slow down', 'pause': 'Pause', 'keep': 'Keep going'}
 _GAMES_KEY = r'System\GameConfigStore\Children'
 _GAMES_FOR = 60.0           # s: how long the list of games is kept before it is read again
 _GAME_EVERY = 1500          # ms: how often the window in front is looked at
@@ -1619,26 +1813,10 @@ _game_watch = None
 _game_callbacks: list = []
 
 
-def game_quiet_chosen() -> bool:
-    """Whether the suite keeps quiet while a full-screen game is in front, as chosen in Hanami."""
-    return _suite_value('GameQuiet') != 0
-
-
-def set_game_quiet(on: bool) -> None:
-    import winreg
-    _set_suite_value('GameQuiet', winreg.REG_DWORD, 1 if on else 0)
-    _check_game()
-
-
 def game_downloads() -> str:
-    """What Grabbit does with its downloads while a game is in front: 'slow', 'pause' or 'keep'."""
-    value = _suite_value('GameDownloads')
-    return value if value in GAME_DOWNLOADS else 'slow'
-
-
-def set_game_downloads(name: str) -> None:
-    import winreg
-    _set_suite_value('GameDownloads', winreg.REG_SZ, name if name in GAME_DOWNLOADS else 'slow')
+    """What Grabbit does with its downloads while a game is in front: always 'slow' (1 MB/s down,
+    64 KB/s up)."""
+    return 'slow'
 
 
 def _known_games() -> frozenset:
@@ -1741,14 +1919,13 @@ def game_in_front() -> bool:
 
 
 def quiet_now() -> bool:
-    """Whether the suite keeps quiet now: a full-screen game is in front, and that is chosen."""
+    """Whether the suite keeps quiet now: a full-screen game is in front."""
     _watch_games()
     return _game_quiet
 
 
 def on_game(callback) -> None:
-    """Call callback(quiet) whenever a full-screen game comes to the front, or leaves it (while
-    the suite is to keep quiet for games)."""
+    """Call callback(quiet) whenever a full-screen game comes to the front, or leaves it."""
     _game_callbacks.append(callback)
     _watch_games()
 
@@ -1767,7 +1944,7 @@ def _watch_games() -> None:
 def _check_game() -> None:
     global _game_quiet
     try:
-        quiet = game_quiet_chosen() and game_in_front()
+        quiet = game_in_front()
     except OSError:
         quiet = False
     if quiet == _game_quiet:
@@ -1792,7 +1969,12 @@ def restyle(widget: QWidget, make) -> None:
     animations or Windows' light or dark change."""
     widget._suite_restyle = make
     _restyled.add(widget)
-    widget.setStyleSheet(make())
+    _restyle_now(widget)
+
+
+def _restyle_now(widget: QWidget) -> None:
+    with mode_of(widget):
+        widget.setStyleSheet(widget._suite_restyle())
 
 
 def on_restyle(callback) -> None:
@@ -1804,9 +1986,14 @@ def on_restyle(callback) -> None:
 def _suite_changed() -> None:
     """The look, the animations or Windows' light or dark changed: style sheets are made again,
     check boxes become switches (or back), and glass windows take the new glass."""
+    for window in QApplication.topLevelWidgets():
+        if window.property(_OWN_MODE):
+            window._suite_dark = None
+            _choose_mode(window)
+            _remode(window)
     for widget in list(_restyled):
         try:
-            widget.setStyleSheet(widget._suite_restyle())
+            _restyle_now(widget)
         except RuntimeError:                                # gone
             _restyled.discard(widget)
     for callback in list(_callbacks):
@@ -1866,6 +2053,11 @@ def _accent(hwnd: int, state: int, color: int = 0) -> None:
 
 
 def _apply_glass(window: QWidget) -> None:
+    with mode_of(window):
+        _glass_as_it_is(window)
+
+
+def _glass_as_it_is(window: QWidget) -> None:
     hwnd = int(window.winId())
     _dwm(hwnd, _DWMWA_USE_IMMERSIVE_DARK_MODE, 1 if is_dark() else 0)
     if _frameless(window):
@@ -1943,7 +2135,7 @@ def _glass_palette(palette: QPalette) -> QPalette:
 
 
 def frost(window: QWidget, fade: bool = True, backdrop: str | None = None, own_words: bool = False,
-          kept_clear: bool = False) -> None:
+          kept_clear: bool = False, own_mode: bool = False) -> None:
     """Make a window glass, with the suite's animations - call before it is first shown. A
     frameless window then paints itself with paint_glass() and no shadow when glass_on(), and
     opens with an animation - unless not fade, for one that sees to its own opacity. A framed one
@@ -1953,11 +2145,14 @@ def frost(window: QWidget, fade: bool = True, backdrop: str | None = None, own_w
     a frameless window Windows keeps other windows from going under (Dockline's bar with auto-hide
     off, an app bar): what is behind it changes only when it moves, so its glass keeps what it
     last saw there rather than make it up from what is around it - the windows beside it, which
-    came out as streaks of them stretched across it (Dockline 0.5.47)."""
+    came out as streaks of them stretched across it (Dockline 0.5.47). own_mode: a frameless window
+    of ordinary widgets, or painted in colors(), that turns light or dark as a whole by what is
+    behind it; it paints itself, and what is on it, inside mode_of()."""
     window.installEventFilter(_frosting())
     window.setProperty(_FROSTED, True)
     window.setProperty(_OWN_WORDS, own_words)
     window.setProperty(_KEPT_CLEAR, kept_clear)
+    window.setProperty(_OWN_MODE, own_mode)
     window.setProperty('_suite_fade', fade)
     window._suite_backdrop = backdrop
     if glass_on():
@@ -2004,8 +2199,10 @@ class _Frosting(QObject):
             if glass_on():
                 painter = QPainter(obj)
                 painter.setClipRegion(event.region())    # the parts asked for: a rim repaint is its band, not the whole window
-                _paint_bridge(painter, obj)
-                painter.fillRect(event.rect(), veil())      # frosted: Windows' blur under a plain tint, no rim
+                tint = veil()
+                if not _paint_veiled_bridge(painter, obj, tint):
+                    _paint_bridge(painter, obj)
+                    painter.fillRect(event.rect(), tint)   # frosted: Windows' blur under a plain tint, no rim
                 painter.end()
             if getattr(obj, '_suite_backdrop', None):
                 return _paint_backdrop(obj, event)
@@ -2047,7 +2244,7 @@ class _Frosting(QObject):
         return False
 
 
-_HELD_PICTURES = ('_suite_shot', '_suite_clean', '_suite_lens', '_suite_bridge', '_suite_backdrop_pixmap')
+_HELD_PICTURES = ('_suite_shot', '_suite_clean', '_suite_lens', '_suite_bridge', '_suite_veiled', '_suite_backdrop_pixmap')
 
 
 def _let_go(window: QWidget) -> None:
@@ -2088,6 +2285,7 @@ def _bridge_from(window: QWidget, shot: QPixmap) -> None:
     painter.fillRect(QRectF(0, 0, glass.width(), glass.height()), _acrylic_like())
     painter.end()
     window._suite_bridge = glass
+    window._suite_veiled = None
     window._suite_bridge_opacity = 1.0
     ref = weakref.ref(window)
 
@@ -2112,9 +2310,31 @@ def _bridge_from(window: QWidget, shot: QPixmap) -> None:
     def done(w) -> None:
         if getattr(w, '_suite_bridge', None) is glass:
             w._suite_bridge = None
+            w._suite_veiled = None
             w.update()
 
     QTimer.singleShot(_BRIDGE_HOLD, fade)
+
+
+def _paint_veiled_bridge(painter, window: QWidget, tint: QColor) -> bool:
+    """The bridge and the veil over it as one picture, while the bridge is at full strength (its
+    first 1.2 s): each paint then is one blit, not a blit and a blend over the same pixels - paints
+    of a window opening, as its parts rise, were 40% of the windows' thread on a laptop on battery
+    (2026-12-20). False (nothing drawn) when the bridge is gone or fading: drawn as ever."""
+    glass = getattr(window, '_suite_bridge', None)
+    if glass is None or window._suite_bridge_opacity < 1.0:
+        return False
+    key = (id(glass), tint.rgba(), glass.width(), glass.height())
+    kept = getattr(window, '_suite_veiled', None)
+    if kept is None or kept[0] != key:
+        picture = glass.copy()
+        picture.setDevicePixelRatio(glass.devicePixelRatio())
+        over = QPainter(picture)
+        over.fillRect(QRectF(picture.rect()), tint)
+        over.end()
+        kept = window._suite_veiled = (key, picture)
+    painter.drawPixmap(0, 0, kept[1])
+    return True
 
 
 def _paint_bridge(painter, window: QWidget) -> None:
@@ -2560,6 +2780,7 @@ def _took(window: QWidget, shot, at: QPoint, tone: tuple | None, clean: QImage |
         if old is not None and (_live(window) or framed) and not fresh:
             tone = tuple(0.6 * a + 0.4 * b for a, b in zip(old, tone))
         window._suite_tone = tone
+        _choose_mode(window)
     if not framed:
         window.update()                     # a framed one's veil doesn't show its shot
 
@@ -2845,7 +3066,7 @@ def _tone(shot, inner: QRectF) -> tuple[float, float, float, float]:
     return mean, busy, smooth[edge], smooth[-1 - edge]
 
 
-TONE_SPREAD = 0.08      # the darker and brighter parts behind a window: this share in from either end
+TONE_SPREAD = 0.03      # the darker and brighter parts behind a window: this share in from either end
 
 
 def _tone_around(shot: QPixmap, inside: QRectF) -> tuple[float, float, float, float]:
@@ -3102,6 +3323,7 @@ def _frost_tint(window: QWidget) -> int:
         return _clear_scaled(64 if is_dark() else 56)
     tone = getattr(window, '_suite_tone', None) or (0.5, 0.05)
     mean, busy = tone[0], tone[1]
+    read = getattr(window, '_suite_read', DIM_READ)
     low, high = (tone[2], tone[3]) if len(tone) > 3 else (mean, mean)
     # Enough tint to bring the darker part behind up to READ_LIGHT under dark text (the brighter part
     # down to READ_DARK under light text), whatever transparency is chosen. The old lift went by the
@@ -3109,9 +3331,36 @@ def _frost_tint(window: QWidget) -> int:
     # full transparency, dark words sat on a 24% veil over the dark half (Keytap's picker, 2026-11-23).
     if is_dark():
         need = 255 * (1 - READ_DARK / high) if high > READ_DARK else 0.0
-        return _clear_scaled(64, max(150 * max(0.0, mean - 0.4), need) + 400 * busy, 170)
+        return max(_clear_scaled(64, max(150 * max(0.0, mean - 0.4), need) + 400 * busy, 170), _least_tint(low, high, read))
     need = 255 * (READ_LIGHT - low) / (1 - low) if low < READ_LIGHT else 0.0
-    return _clear_scaled(56, max(130 * max(0.0, 0.6 - mean), need) + 400 * busy, 160)
+    return max(_clear_scaled(56, max(130 * max(0.0, 0.6 - mean), need) + 400 * busy, 160), _least_tint(low, high, read))
+
+
+def _least_tint(low: float, high: float, read: float) -> int:
+    """The least tint the window's dimmest words (colors().dim) can be read over, from the darkest
+    (low) to the brightest (high) of what is behind it, at a contrast of read: never thinned, however clear the glass.
+    Thinned to half at full transparency, a light card over a dark sign-in page came out a middling
+    grey its dim lines could not be seen on (Keytap's picker, 2026-12-25)."""
+    dark = is_dark()
+    c = _colors(dark, True)
+    dim = _relative(c.dim)
+    if dark:
+        limit = _shown((dim + 0.05) / read - 0.05)
+        chip = c.chip.alphaF()                   # what lies in a box, on its paler ground, too
+        limit, worst = (limit - chip) / (1 - chip), high
+    else:
+        limit, worst = _shown((dim + 0.05) * read - 0.05), low
+    if (worst <= limit) if dark else (worst >= limit):
+        return 0
+    fill = walled(QColor(0, 0, 0) if dark else QColor(255, 255, 255))
+    ground = _shown(_relative(fill))
+    return min(255, math.ceil(255 * (worst - limit) / (worst - ground)))
+
+
+def _shown(light: float) -> float:
+    """The grey (0 to 1, as a screen is given it) that looks this bright (_relative, reversed)."""
+    light = max(0.0, light)
+    return light * 12.92 if light <= 0.0031308 else 1.055 * light ** (1 / 2.4) - 0.055
 
 
 def _paint_frosted(painter, rect, radius: float, window: QWidget, lens: QPixmap) -> None:
@@ -3158,6 +3407,7 @@ class Words:
 LIGHT_WORDS, DARK_WORDS = QColor('#f4f4f7'), QColor('#16161b')
 WORDS_READ = 4.5          # the contrast words keep with what is behind them, as WCAG asks of text
 DIM_READ = 3.6            # and a dim line under them, still easy to read but plainly the lesser
+FLOWER_READ = 4.6         # ...on the bare glass of a pop-up with a flower on it, which takes some of that away (window._suite_read)
 _WORDS_LEAN = 1.15        # the mode's own colour stays unless the other reads this much better
 
 
@@ -3468,7 +3718,8 @@ def _paint_fade(obj, state: dict, painter: QPainter) -> bool:
     radius = min(8.0, r.height() / 2) if radius is None else radius
     path = QPainterPath()
     path.addRoundedRect(r, radius, radius)
-    dark = is_dark()
+    with mode_of(obj):
+        dark = is_dark()
     hover, press = state['hover'], state['press']
     if hover > 0.01:
         painter.fillPath(path, QColor(255, 255, 255, int((22 if dark else 70) * hover)))
@@ -3531,6 +3782,9 @@ def stop_animation(animation) -> None:
 SCROLL_MS = 150              # a wheel notch's scroll glides this long (the next one picks it up from where it is)
 
 
+_WHEEL_VALUES = (QSlider, QAbstractSpinBox, QComboBox)
+
+
 class _Wheels(QObject):
     """Every scroll area's mouse wheel, gliding: Qt jumps a notch's 60 px at once. The distance is
     Qt's own (lines a notch times the bar's step); only the getting there is animated. A touchpad's
@@ -3538,7 +3792,23 @@ class _Wheels(QObject):
     with nothing to scroll that way - the wheel then goes on to what holds it, as it would."""
 
     def eventFilter(self, obj, event):
-        if event.type() != QEvent.Wheel or not motion_on():
+        if event.type() != QEvent.Wheel:
+            return False
+        if isinstance(obj, _WHEEL_VALUES):
+            # Settings can also live inside a launcher's page stack.
+            parent = obj
+            while parent is not None and parent.objectName() != 'settings':
+                if parent.isWindow():
+                    return False
+                parent = parent.parentWidget()
+            if parent is None:
+                return False
+            # Skip the control's wheelEvent even after a click gave it focus.
+            # Qt passes an ignored wheel to the parent with its original deltas.
+            # An open combo's list has its own viewport and still scrolls.
+            event.ignore()
+            return True
+        if not motion_on():
             return False
         area = obj.parent() if isinstance(obj, QWidget) else None
         if not isinstance(area, QAbstractScrollArea) or obj is not area.viewport():
@@ -3733,15 +4003,24 @@ class _Rise(QGraphicsEffect):
         super().__init__(parent)
         self.step = 0.0
         self.by = by
+        self._shot = None       # the part as it looks, drawn once for its whole rise
 
     def boundingRectFor(self, rect):
         return rect.adjusted(0, 0, 0, self.by)
 
     def draw(self, painter):
         if self.step >= 1.0:
+            self._shot = None
             self.drawSource(painter)
             return
-        pixmap = self.sourcePixmap(Qt.LogicalCoordinates, QPoint(), QGraphicsEffect.NoPad)
+        # The part is drawn once and that picture moved: drawing it anew each frame laid out all
+        # its words again every frame, and a window's sections rising took a fifth of the windows'
+        # thread as it opened on a laptop (2026-12-20). A part changing meanwhile shows so at the
+        # end of its rise, a few frames later; one that changes size is drawn again.
+        size = self.sourceBoundingRect(Qt.LogicalCoordinates).size().toSize()
+        pixmap = self._shot
+        if pixmap is None or pixmap.isNull() or (pixmap.deviceIndependentSize().toSize() != size):
+            pixmap = self._shot = self.sourcePixmap(Qt.LogicalCoordinates, QPoint(), QGraphicsEffect.NoPad)
         painter.save()
         painter.setOpacity(painter.opacity() * self.step)
         painter.drawPixmap(QPointF(0, self.by * (1.0 - self.step)), pixmap)

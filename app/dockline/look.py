@@ -557,9 +557,11 @@ def card_css(look: Look) -> str:
     QLabel#title {{ font-family: '{serif_family()}'; font-size: 13pt; font-weight: 400; }}
     QLabel#big {{ font-size: 30px; font-weight: 600; }}
     QLabel#sub {{ color: {rgba(look.sub)}; font-size: 13px; }}
-    QPushButton {{ background: {rgba(look.tile)}; border: none; border-radius: 8px; padding: 6px 12px;
+    QPushButton {{ background: {rgba(look.tile)}; border: 1px solid transparent; border-radius: 14px; padding: 5px 11px;
                    min-height: 20px; }}
     QPushButton:hover {{ background: {rgba(look.hover)}; }}
+    QPushButton:focus {{ border-color: {fg}; }}
+    QPushButton:pressed {{ background: {PINK}; color: {ON_PINK}; }}
     QPushButton:checked, QPushButton#primary {{ background: {PINK}; color: {ON_PINK}; }}
     QPushButton#icon {{ font-family: '{icon_family()}'; font-size: 14px; padding: 6px; min-width: 20px; }}
     QPushButton#row {{ text-align: left; padding: 8px 10px; }}
@@ -620,9 +622,10 @@ def settings_css(look: 'Look', opacity: int = 18) -> str:
     QLabel#title {{ font-size: 15px; font-weight: 600; }}
     QLabel#name {{ font-weight: 600; }}
     QLabel#sub {{ color: {sub}; font-size: 13px; }}
-    QPushButton {{ background: {button}; border: 1px solid {line}; border-radius: 8px; padding: 7px 14px; }}
+    QPushButton {{ background: {button}; border: 1px solid {line}; border-radius: 14px; padding: 7px 14px; }}
     QPushButton:hover {{ background: {hover}; }}
-    QPushButton:checked {{ background: {PINK}; color: {ON_PINK}; border-color: {PINK}; }}
+    QPushButton:pressed, QPushButton:checked {{ background: {PINK}; color: {ON_PINK}; border-color: {PINK}; }}
+    QPushButton:focus {{ border-color: {fg}; }}
     QLineEdit {{ background: {button}; border: 1px solid {line}; border-radius: 8px; padding: 7px 10px;
                  selection-background-color: {PINK}; selection-color: {ON_PINK}; }}
     QCheckBox {{ spacing: 10px; }}

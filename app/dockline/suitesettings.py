@@ -1027,7 +1027,7 @@ def misaligned(window: QWidget, tolerance: float = 1.0) -> list[tuple[str, str, 
     an icon (the user, 2026-11-27: "text not centered man check all the text") is caught.
 
     A one-line theme.Label is checked against the widgets of its own parent that sit beside it
-    (not above or below), up to 40 px tall, overlapping most of its height; a switch row's name
+    (not above or below), up to 40 px tall (a picture 64: an app's icon on its card), overlapping most of its height; a switch row's name
     against its switch, unless a line about it makes the two a pair (a line named 'name' with
     a widget named 'about' beside it, as a field's name over its value). A picture (a logo) is
     measured by the picture, not its label's box, and a line over even part of it is checked:
@@ -1072,7 +1072,7 @@ def misaligned(window: QWidget, tolerance: float = 1.0) -> list[tuple[str, str, 
             beside.append(box)
         for w in beside:
             r = drawn(w)
-            if not 8 <= r.height() <= 40 or (r.right() >= at.left() and r.left() <= at.right()):
+            if not 8 <= r.height() <= (64 if picture(w) else 40) or (r.right() >= at.left() and r.left() <= at.right()):
                 continue
             shared = min(r.bottom(), at.bottom()) - max(r.top(), at.top())
             if shared < (0.3 * at.height() if picture(w) else 0.6 * min(r.height(), at.height())):
