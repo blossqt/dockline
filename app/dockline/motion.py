@@ -206,9 +206,8 @@ class Roll:
               align=Qt.AlignLeft) -> None:
         """text in rect (centred in its height), rolling from the last text painted."""
         self.set(text)
-        font = L.font(pixels, weight)
-        painter.setFont(font)
-        metrics = QFontMetricsF(font)
+        painter.setFont(L.font(pixels, weight))
+        metrics = L.metrics(pixels, weight)
         rolling = self.t < 1.0 and self.old != self.text
         count = max(len(self.old), len(self.text)) if rolling else len(self.text)
         new = self.text.rjust(count)
@@ -302,6 +301,7 @@ class Magnifier(QWidget):
         self.target: float | None = None
         self.strength = 0.0
         self.want = 0.0
+        self.strip_cleared = False
         self.last = time.perf_counter()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.step)
@@ -386,7 +386,13 @@ class Magnifier(QWidget):
         if settled:
             self.timer.stop()
         self.update()
-        self.strip.update()
+        if not self.strip_cleared:                    # once: while this layer draws the apps, nothing is
+            self.strip_cleared = True                 # painted on the strip under it
+            self.strip.update()
+
+    def showEvent(self, event):
+        self.strip_cleared = False
+        super().showEvent(event)
 
     def placed(self) -> list:
         """Each app shown, those coming or going too, with its tile in the strip's coordinates."""

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRectF, Qt
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPixmap, QRegion
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QPushButton, QScrollArea, QVBoxLayout, QWidget)
@@ -17,21 +17,22 @@ ALL = 'All widgets'
 class _Choice(QFrame):
     """One widget in the picker: its name and what it does, pink while it is on the dock."""
 
-    def __init__(self, widget, on: bool, toggled, preview: QPixmap | None = None):
+    def __init__(self, widget, on: bool, picker):
         super().__init__()
         self.setObjectName('choice')
         self.setCursor(Qt.PointingHandCursor)
         self.key = widget.ID
-        self.toggled = toggled
+        self.toggled = picker.toggle
+        self._sample = lambda: picker.preview(widget)
+        self._queued = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(4)
-        if preview is not None:
-            picture = QLabel()
-            picture.setPixmap(preview)
-            picture.setObjectName('preview')
-            layout.addWidget(picture, 0, Qt.AlignLeft)
-            layout.addSpacing(8)
+        self.picture = QLabel()
+        self.picture.setObjectName('preview')
+        self.picture.setFixedHeight(picker.dock.bar_height + 8)          # and the space under it
+        self.picture.setContentsMargins(0, 0, 0, 8)
+        layout.addWidget(self.picture, 0, Qt.AlignLeft)
         name = QLabel(widget.NAME)
         name.setObjectName('name')
         about = QLabel(widget.ABOUT)
@@ -40,7 +41,18 @@ class _Choice(QFrame):
         layout.addWidget(name)
         layout.addWidget(about)
         layout.addStretch(1)
+        if widget.ID in picker.samples:          # drawn already: there at once, as every click makes the cards anew
+            self._queued = True
+            self._load_preview()
         self.set_on(on)
+
+    def _load_preview(self) -> None:
+        preview = self._sample()
+        self._sample = None
+        if preview is not None:
+            self.picture.setPixmap(preview)
+        else:
+            self.picture.hide()                  # it could not be drawn: no gap in its place
 
     def set_on(self, on: bool) -> None:
         self.on = on
@@ -60,6 +72,11 @@ class _Choice(QFrame):
         """On the dock: the card as any other, its outline in the suite's pink and a round pink
         check in its corner (black, as before, was jarring on the glass)."""
         super().paintEvent(event)
+        # Only cards that enter the viewport need a live tile sample. Render
+        # outside this paint, with the card as context so filtering cancels it.
+        if not self._queued:
+            QTimer.singleShot(0, self, self._load_preview)
+            self._queued = True
         if not self.on:
             return
         painter = QPainter(self)
@@ -78,6 +95,8 @@ class _Choice(QFrame):
 
 
 class Picker(QWidget):
+    WIDEST = 340                 # a preview's room on its card
+
     def __init__(self, dock, embedded: bool = False):
         """A window of its own, or (embedded) the Widgets page of Settings."""
         super().__init__() if embedded else super().__init__(None, Qt.Window)
@@ -141,7 +160,7 @@ class Picker(QWidget):
         main = QVBoxLayout(self)
         main.setContentsMargins(4, 4, 4, 4)
         main.setSpacing(suitesettings.ITEMS)
-        main.addWidget(suitesettings.heading('Widgets', 21))
+        main.addWidget(suitesettings.page_title('Widgets'))
         groups_box = QGridLayout()
         groups_box.setContentsMargins(0, 0, 0, 0)
         groups_box.setHorizontalSpacing(8)
@@ -171,7 +190,8 @@ class Picker(QWidget):
                                           '(double-click the handle to reset).'))
         self.area = suitesettings.scrolled(QWidget())
         main.addWidget(self.area, 1)
-        self.refresh()
+        # SettingsWindow.show_page populates this page on entry. Rendering every
+        # preview here also blocked opening General, then built the grid twice.
 
     def choose_group(self, name: str) -> None:
         self.group = name
@@ -193,7 +213,7 @@ class Picker(QWidget):
         grid.setContentsMargins(0, 0, 8, 0)
         grid.setSpacing(8)
         for index, widget in enumerate(shown):
-            grid.addWidget(_Choice(widget, widget.ID in chosen, self.toggle, self.preview(widget)),
+            grid.addWidget(_Choice(widget, widget.ID in chosen, self),
                            index // 2, index % 2)
         if not shown:
             empty = QLabel('No widgets match this search.')
@@ -206,8 +226,8 @@ class Picker(QWidget):
         self.area.setWidget(host)
 
     def preview(self, widget) -> QPixmap | None:
-        """The widget as it looks on the dock now: a sample drawn once, never shown on screen, on a
-        strip of the dock's own colour."""
+        """The widget as it looks on the dock now, as wide as its words need: a sample drawn once,
+        never shown on screen, on a strip of the dock's own colour."""
         if widget.ID in self.samples:
             return self.samples[widget.ID]
         picture = None
@@ -218,14 +238,23 @@ class Picker(QWidget):
                 tile.tick()
             except Exception:
                 pass
+            if widget.ID == 'apps':
+                tile.sample()
             width = tile.sizeHint().width() if widget.ID == 'apps' else tile.width()
-            tile.resize(max(1, min(width, 340)), self.dock.tile_height)
             # drawn onto a clear picture: grab() would fill the tile's clear background with white
             ratio = self.devicePixelRatioF() or 1.0
-            shot = QPixmap(round(tile.width() * ratio), round(tile.height() * ratio))
-            shot.setDevicePixelRatio(ratio)
-            shot.fill(Qt.transparent)
-            tile.render(shot, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+            for _ in range(3):                   # wider while its words are cut ("Chargi…")
+                width = max(1, min(width, self.WIDEST))
+                tile.setFixedWidth(width)
+                tile.resize(width, self.dock.tile_height)
+                shot = QPixmap(round(tile.width() * ratio), round(tile.height() * ratio))
+                shot.setDevicePixelRatio(ratio)
+                shot.fill(Qt.transparent)
+                tile._short = 0
+                tile.render(shot, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+                if not tile._short or width == self.WIDEST:
+                    break
+                width += tile._short
             tile.retire()
             tile.deleteLater()
             pad = 8

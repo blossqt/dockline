@@ -31,8 +31,11 @@ Wire format: one JSON object per line over the named pipe
 \\\\.\\pipe\\hanami-tray-<user>.
     app -> Hanami   {"t": "hello", "app", "pid", "icon": base64 PNG}
                     {"t": "menu", "items": [...], "tooltip"}
-                    {"t": "notify", "title", "body"}
-    Hanami -> app   {"t": "click", "id"}
+                    {"t": "notify", "title", "body"}, and if wanted "click" (the id sent back when the
+                    card is clicked), "button" (words for a button that does so) and "error" (true)
+    Hanami -> app   {"t": "welcome", "clicks": true}   after hello: a notify's click comes back
+                    {"t": "click", "id"}
+A side ignores a "t" it doesn't know, so a newer one can talk to an older one.
 """
 
 from __future__ import annotations
@@ -81,6 +84,8 @@ _kernel32.SetEvent.restype = wintypes.BOOL
 _kernel32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL,
                                              wintypes.DWORD]
 _kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
 
@@ -90,6 +95,9 @@ _FILE_FLAG_OVERLAPPED = 0x40000000
 _INVALID_HANDLE = wintypes.HANDLE(-1).value
 _INFINITE = 0xFFFFFFFF
 _WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 258
+_LAST_WRITES = 0.3          # seconds to write what is queued once stop() is asked
+_STOP_WAIT = 0.5            # seconds stop() waits for the link's thread, at most
 _ERROR_MORE_DATA, _ERROR_IO_PENDING = 234, 997
 _READ_SIZE = 64 * 1024
 
@@ -111,6 +119,7 @@ class SuiteLink:
         # Wakes the link's thread when the app queues something or stops it (auto-reset).
         self._wake = _kernel32.CreateEventW(None, False, False, None)
         self.connected = False
+        self.passes_clicks = False          # Hanami has said a card's click comes back
 
     def __del__(self):
         if getattr(self, '_wake', None):
@@ -121,18 +130,19 @@ class SuiteLink:
 
     def start(self) -> None:
         if self._thread is None or not self._thread.is_alive():
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run, name=f'suitelink-{self.app}', daemon=True)
+            self._stop = threading.Event()      # its own: one left behind by stop() still sees its
+            self._thread = threading.Thread(target=self._run, args=(self._stop,),
+                                            name=f'suitelink-{self.app}', daemon=True)
             self._thread.start()
 
     def stop(self) -> None:
-        """Leave Hanami's menu (on quit, or when the app hides from the tray)."""
+        """Leave Hanami's menu (on quit, or when the app hides from the tray). What is queued is
+        sent first; this never takes much more than half a second."""
         self._stop.set()
         _kernel32.SetEvent(self._wake)
         if self._thread is not None:
-            self._thread.join(2)
+            self._thread.join(_STOP_WAIT)
             self._thread = None
-        self._stop.clear()
 
     def set_menu(self, items: list[dict], tooltip: str = '') -> None:
         message = {'t': 'menu', 'items': items, 'tooltip': tooltip or self.app}
@@ -145,45 +155,49 @@ class SuiteLink:
             self._outbox.append(json.dumps(message))
         _kernel32.SetEvent(self._wake)
 
-    def notify(self, title: str, body: str = '') -> bool:
-        """Show a notification from Hanami's icon; False if Hanami isn't there to show it."""
+    def notify(self, title: str, body: str = '', click: str = '', button: str = '', error: bool = False) -> bool:
+        """Have Hanami show a card in the corner; False if Hanami isn't there to show it. click: what
+        comes back through on_click if the card, or its button (named so), is clicked."""
         with self._lock:
             if not self.connected:
                 return False
-            self._outbox.append(json.dumps({'t': 'notify', 'title': title, 'body': body}))
+            message = {'t': 'notify', 'title': title, 'body': body}
+            message |= {k: v for k, v in (('click', click), ('button', button), ('error', error)) if v}
+            self._outbox.append(json.dumps(message))
         _kernel32.SetEvent(self._wake)
         return True
 
     # ------------------------------------------------------------------ the link's thread
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
+    def _run(self, stop: threading.Event) -> None:
+        while not stop.is_set():
             try:
                 handle = _kernel32.CreateFileW(PIPE_PATH, _GENERIC_READ | _GENERIC_WRITE, 0, None,
                                                _OPEN_EXISTING, _FILE_FLAG_OVERLAPPED, None)
                 if not handle or handle == _INVALID_HANDLE:
-                    self._stop.wait(self._retry)            # Hanami isn't running (yet)
+                    stop.wait(self._retry)                  # Hanami isn't running (yet)
                     continue
                 try:
-                    self._session(handle)
+                    self._session(handle, stop)
                 finally:
                     _kernel32.CloseHandle(handle)
                     if self.connected:
                         with self._lock:
-                            self.connected = False
+                            self.connected = self.passes_clicks = False
                         self._call(self._on_state, False)
             except Exception:  # noqa: BLE001 - a Windows hiccup must not end the link
                 import traceback
                 traceback.print_exc()
             try:
-                self._stop.wait(self._retry)
+                stop.wait(self._retry)
             except OSError:
                 pass
 
-    def _session(self, handle) -> None:
+    def _session(self, handle, stop: threading.Event) -> None:
         hello = {'t': 'hello', 'app': self.app, 'pid': os.getpid(), 'icon': self._icon, 'v': VERSION}
         with self._lock:
             self._outbox = [json.dumps(hello)] + ([json.dumps(self._menu)] if self._menu else [])
+            self.passes_clicks = False
             self.connected = True
         self._call(self._on_state, True)
         read_event = _kernel32.CreateEventW(None, True, False, None)
@@ -199,11 +213,11 @@ class SuiteLink:
         waits = (wintypes.HANDLE * 2)(read_event, self._wake)
         buffer = b''
         try:
-            while not self._stop.is_set():
+            while not stop.is_set():
                 with self._lock:
                     outgoing, self._outbox = self._outbox, []
                 for line in outgoing:
-                    if not _write(handle, (line + '\n').encode('utf-8'), write_event):
+                    if not _write(handle, (line + '\n').encode('utf-8'), write_event, stop):
                         return
                 if not pending:
                     if not _kernel32.ReadFile(handle, chunk, _READ_SIZE, None, ctypes.byref(reading)) \
@@ -226,6 +240,12 @@ class SuiteLink:
                 while b'\n' in buffer:
                     line, buffer = buffer.split(b'\n', 1)
                     self._received(line)
+            with self._lock:                            # queued just before stop(): still sent
+                outgoing, self._outbox = self._outbox, []
+            deadline = time.monotonic() + _LAST_WRITES
+            for line in outgoing:
+                if not _write(handle, (line + '\n').encode('utf-8'), write_event, stop, deadline):
+                    return
         finally:
             if pending:                                 # the kernel must be done with chunk first
                 _kernel32.CancelIoEx(handle, ctypes.byref(reading))
@@ -240,6 +260,8 @@ class SuiteLink:
             return
         if message.get('t') == 'click' and isinstance(message.get('id'), str):
             self._call(self._on_click, message['id'])
+        elif message.get('t') == 'welcome':
+            self.passes_clicks = message.get('clicks') is True
 
     @staticmethod
     def _call(callback, value) -> None:
@@ -250,12 +272,20 @@ class SuiteLink:
             traceback.print_exc()
 
 
-def _write(handle, data: bytes, event) -> bool:
+def _write(handle, data: bytes, event, stop: threading.Event, deadline: float | None = None) -> bool:
+    """Write it all. A Hanami that isn't reading is waited for until stop() is asked, and then
+    only until the deadline."""
     written = wintypes.DWORD()
     view = ctypes.create_string_buffer(data, len(data))
     writing = _Overlapped(hEvent=event)
     if not _kernel32.WriteFile(handle, view, len(data), None, ctypes.byref(writing)) \
             and ctypes.get_last_error() != _ERROR_IO_PENDING:
         return False
+    while _kernel32.WaitForSingleObject(event, 50) == _WAIT_TIMEOUT:
+        if stop.is_set():
+            deadline = deadline or time.monotonic() + _LAST_WRITES
+            if time.monotonic() >= deadline:
+                _kernel32.CancelIoEx(handle, ctypes.byref(writing))
+                break                                   # the result below waits for that
     return bool(_kernel32.GetOverlappedResult(handle, ctypes.byref(writing), ctypes.byref(written), True)) \
         and written.value == len(data)

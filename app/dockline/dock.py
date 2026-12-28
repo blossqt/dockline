@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import sys
 import time
 from ctypes import wintypes
 
 from PySide6.QtCore import QEventLoop, QPoint, QPointF, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QCursor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QBrush, QColor, QCursor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QWidget
 
 from . import look as L
@@ -179,7 +180,7 @@ class Dock(QWidget):
         if not testing:
             # The Glass style is the suite's Frosted: the screen behind the bar, blurred (taken and
             # kept up as every suite pop-up's is), under the suite's tint - and as see-through as
-            # Hanami's Settings > Appearance > Glass says, followed within seconds.
+            # the suite's glass is (theme.glass_clear).
             self.own_corners = True          # its 14 px corners are its own, not Windows' 8 (glassfix)
             # Its words change colour to read over what is behind (look.words_at), as Keytap's
             # pop-up's do, rather than the glass thickening under them.
@@ -207,6 +208,7 @@ class Dock(QWidget):
         self.picker = None
         self.settings_window = None
         self.veil = None
+        self._pane: tuple | None = None       # its glass as painted (glass_pane)
         self.full_screen = False
         self._drag_from: QPoint | None = None
         self.moving = False
@@ -601,7 +603,7 @@ class Dock(QWidget):
 
     def glass_fill(self, look: L.Look | None = None) -> QColor:
         """The Glass style's tint: the suite's frosted one (black on dark, white on light), as clear as
-        Hanami's Settings > Appearance > Glass says - of the bar's look, or a card's (card_look)."""
+        the suite's glass is (theme.glass_clear) - of the bar's look, or a card's (card_look)."""
         look = look or self.look
         if not look.glass:
             return look.c(look.bar)
@@ -820,8 +822,10 @@ class Dock(QWidget):
         elif code in (win.HSHELL_WINDOWACTIVATED, win.HSHELL_RUDEAPPACTIVATED):
             apps.flash(hwnd, False)
             apps.window_changed()
-        elif code in (win.HSHELL_WINDOWCREATED, win.HSHELL_WINDOWDESTROYED, win.HSHELL_REDRAW):
+        elif code in (win.HSHELL_WINDOWCREATED, win.HSHELL_WINDOWDESTROYED):
             apps.window_changed()
+        elif code == win.HSHELL_REDRAW:
+            apps.window_changed(titled=hwnd)
 
     def _poke_ai(self, max_age: float = 20.0) -> None:
         if self.main and not self.testing and any(t.GROUP == 'AI' for t in self.tiles):
@@ -1159,6 +1163,35 @@ class Dock(QWidget):
             if layer is not None and layer.isVisible():
                 QTimer.singleShot(0, layer.place)        # once the row has been laid out at the new size
 
+    def glass_pane(self, radius: float) -> QPixmap | None:
+        """The bar's glass as painted, kept from the second time it is asked for: a gauge gliding or the
+        media bars moving repaint the glass under them on every frame, the same each time. Made
+        again when what it is made of changes; None the first time, and without glass of the screen."""
+        lens = theme._lens_for(self) if theme._screen_glass(self) else None
+        if lens is None:
+            self._pane = None
+            return None
+        ratio = self.devicePixelRatioF()
+        key = (lens.cacheKey(), theme._frost_fill(self).rgba(), theme.is_dark(), radius, self.width(), self.height(), ratio)
+        kept = self._pane
+        if kept is None or kept[0] != key:
+            self._pane = key, None
+            return None
+        if kept[1] is None:
+            pane = QPixmap(math.ceil(self.width() * ratio), math.ceil(self.height() * ratio))
+            pane.setDevicePixelRatio(ratio)
+            pane.fill(Qt.transparent)
+            painter = QPainter(pane)
+            painter.setRenderHint(QPainter.Antialiasing)
+            theme._paint_frosted(painter, QRectF(self.rect()), radius, self, lens)
+            painter.end()
+            kept = self._pane = key, pane
+        return kept[1]
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._pane = None                                # made again as it shows, like the glass itself
+
     def paintEvent(self, _):
         painter = QPainter(self)
         painter.setCompositionMode(QPainter.CompositionMode_Clear)     # what was drawn before goes:
@@ -1170,7 +1203,11 @@ class Dock(QWidget):
         docked = self.docked() and not self.moving
         radius = 0 if docked else 14              # docked: square, flush with the screen's edges
         if look.glass:
-            theme.paint_glass(painter, QRectF(self.rect()), radius)    # the suite's frosted glass
+            pane = self.glass_pane(radius)
+            if pane is None:
+                theme.paint_glass(painter, QRectF(self.rect()), radius)    # the suite's frosted glass
+            else:
+                painter.drawPixmap(0, 0, pane)
             return
         painter.setPen(Qt.NoPen if docked else QPen(look.c(look.edge), 1))
         painter.setBrush(look.c(look.bar))

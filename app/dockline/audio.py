@@ -202,6 +202,28 @@ def _output_volume(enumerator: ctypes.c_void_p) -> ctypes.c_void_p | None:
         _release(device)
 
 
+def volume_and_mute() -> tuple[int | None, bool | None]:
+    """volume() and output_muted() in one look (each finds the output afresh) - None, None with no
+    output."""
+    try:
+        enumerator = _create(CLSID_MMDeviceEnumerator, IID_IMMDeviceEnumerator)
+    except OSError:
+        return None, None
+    try:
+        endpoint = _output_volume(enumerator)
+        if endpoint is None:
+            return None, None
+        try:
+            level, muted = ctypes.c_float(), wintypes.BOOL()
+            _call(endpoint, 9, ctypes.byref(level), argtypes=(ctypes.c_void_p,))    # GetMasterVolumeLevelScalar
+            _call(endpoint, 15, ctypes.byref(muted), argtypes=(ctypes.c_void_p,))   # GetMute
+            return round(level.value * 100), bool(muted.value)
+        finally:
+            _release(endpoint)
+    finally:
+        _release(enumerator)
+
+
 def volume() -> int | None:
     """How loud the output sound goes to is, 0 to 100 as Windows shows it - None with no output."""
     try:

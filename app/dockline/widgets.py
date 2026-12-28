@@ -5,11 +5,13 @@ from __future__ import annotations
 import calendar
 import ctypes
 import datetime as dt
+import math
 import os
 import time
 import urllib.parse
 import webbrowser
 import winreg
+from dataclasses import replace
 from typing import NamedTuple
 
 from PySide6.QtCore import QEasingCurve, QFileInfo, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -177,6 +179,9 @@ class Tile(QWidget):
             self._shown = shown
             self.update()
 
+    _preview = False             # a sample for the Widgets page (picker.py), not on the dock
+    _short = 0                   # in a sample: how much wider its cut words ask it to be (look.text)
+
     # -- for widgets to fill in
     def setup(self): pass
     def tick(self): pass
@@ -238,10 +243,12 @@ class Tile(QWidget):
 
     # -- helpers
     _card_look = None          # while a click builds a card: the look it opens in (click_now)
+    _paint_look = None         # while it is painted: the bar's, looked up once for all of it
+    _asked = QRect(-9999, -9999, 99999, 99999)       # and the part of it asked for
 
     @property
     def look(self) -> L.Look:
-        return self._card_look or self.dock.look
+        return self._card_look or self._paint_look or self.dock.look
 
     def click_now(self, pos) -> None:
         """A click: what it opens is built in the look its card takes over what is behind it
@@ -318,12 +325,15 @@ class Tile(QWidget):
         return QRectF(max(18.0, self.width() - 11.0), 0.0, 11.0, float(self.height()))
 
     # -- events
-    def paintEvent(self, _):
-        outer, L.PAINTING = L.PAINTING, self             # the widget its words read behind (look.words_at)
+    def paintEvent(self, event):
+        self._asked, self._paint_look = event.rect(), self.look
+        outer = L.PAINTING, L.GROUND
+        L.PAINTING, L.GROUND = self, L.ground(self) if L.ADAPT else None    # what its words read behind (look.words_at)
         try:
             self._paint_tile()
         finally:
-            L.PAINTING = outer
+            self._paint_look = None
+            L.PAINTING, L.GROUND = outer
 
     def _paint_tile(self) -> None:
         painter = QPainter(self)
@@ -331,9 +341,11 @@ class Tile(QWidget):
         look = self.look
         rect = QRectF(self.rect())
         if not self.PLAIN:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(motion.mix(look.c(look.tile), look.c(look.hover), 1.0 if self.card else self.lit))
-            painter.drawRoundedRect(rect, 10, 10)
+            fill = motion.mix(look.c(look.tile), look.c(look.hover), 1.0 if self.card else self.lit)
+            if fill.alpha():                             # none on the Glass bar, until the pointer is on it
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(fill)
+                painter.drawRoundedRect(rect, 10, 10)
         self.paint(painter, rect, look)
         if self.pressed > 0.01 and not self.PLAIN:       # the original's press: brightness down to 70%
             painter.setPen(Qt.NoPen)
@@ -343,7 +355,7 @@ class Tile(QWidget):
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(L.chip(look), 2))
             painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 10, 10)
-        if self.dock.editing:
+        if self.dock.editing and not self._preview:      # a sample is drawn while the Widgets page is open
             badge = self.badge_rect()
             painter.setPen(Qt.NoPen)
             painter.setBrush(L.chip(look))
@@ -530,7 +542,10 @@ class AppsTile(Tile):
         self.soon = QTimer(self)                  # Windows said a window came, went or changed
         self.soon.setSingleShot(True)
         self.soon.setInterval(40)
-        self.soon.timeout.connect(self.refresh)
+        self.soon.timeout.connect(self.look_again)
+        self.titled: set[int] = set()             # windows that only changed title since the last look
+        self.changed = False                      # and whether anything else did
+        self.pins: dict[str, tuple] = {}          # each pin's program, and when its file was last looked at
         self.last_frame = time.perf_counter()
         self.dropping: list[str] = []             # files dragged over the apps
         self.drop_dwell = QTimer(self)            # a file held over an open app brings its window forward
@@ -661,10 +676,35 @@ class AppsTile(Tile):
         panel.show_for(index)
         self.follow_pointer(None)                          # the icons shrink back: the panel sits low
 
-    def window_changed(self) -> None:
-        """Windows told the dock a window opened, closed, came to the front or changed title."""
+    def window_changed(self, titled: int = 0) -> None:
+        """Windows told the dock a window opened, closed, came to the front or changed title (titled)."""
         if self.dragged is None:
+            if titled:
+                self.titled.add(titled)
+            else:
+                self.changed = True
             self.soon.start()
+
+    def look_again(self) -> None:
+        """What Windows told of, a moment later. A title alone is read alone: a terminal whose title
+        spins had every window on the desktop looked through many times a second."""
+        titled, changed = self.titled, self.changed
+        self.titled, self.changed = set(), False
+        if changed or not self.retitle(titled):
+            self.refresh()
+
+    def retitle(self, hwnds: set[int]) -> bool:
+        """New titles for windows the strip has; False when more may have changed."""
+        if win.foreground() != self.front or self.launches:
+            return False
+        places = {window.hwnd: (group, i) for group in self.groups for i, window in enumerate(group.windows)}
+        for hwnd in hwnds:
+            title = win.window_title(hwnd) if hwnd in places else ''
+            if not title:                             # not on the strip, or off it without one
+                return False
+            group, i = places[hwnd]
+            group.windows[i] = replace(group.windows[i], title=title)     # the previews keep the one they opened with
+        return True
 
     def flash(self, hwnd: int, on: bool = True) -> bool:
         """A window requests attention (on), or has it again; True when it has just started to."""
@@ -843,6 +883,9 @@ class AppsTile(Tile):
         now = time.perf_counter()
         frames = min(4.0, (now - self.last_frame) * 60)
         self.last_frame = now
+        whole = self.changes or self.settling
+        moving = {*self.hops, *self.launches, *(key for key, group in zip(self.keys, self.groups)
+                                                if any(w.hwnd in self.flash_at for w in group.windows))}
         if self.changes:
             for key, (start, low, high, ms) in list(self.changes.items()):
                 t = (now - start) * 1000 / ms
@@ -862,8 +905,21 @@ class AppsTile(Tile):
             self.settle(frames)
         self.hops = {key: at for key, at in self.hops.items() if now - at < motion.HOP_MS / 1000}
         self.end_launches()
-        self.update()
+        if whole:
+            self.update()
+        else:
+            self.update_apps(moving)
         self.kick()
+
+    def update_apps(self, keys: set[str]) -> None:
+        """Only these apps' tiles: one hopping, breathing or pulsing leaves the rest of the strip as
+        painted. The whole of it while a layer draws the apps, or an icon waits to be looked at again."""
+        if self.magnified() or self.blank_icons:
+            self.update()
+            return
+        for entry, rect in self.placed():
+            if entry.key in keys:
+                QWidget.update(self, rect.toAlignedRect().adjusted(-1, -1, 1, 1))
 
     def name_of(self, index: int) -> str:
         if not 0 <= index < len(self.groups):
@@ -901,8 +957,8 @@ class AppsTile(Tile):
         web_pins: list[str] = []                  # a web app's windows show on its own pinned shortcut
         for path in (self.dock.cfg['pinned'] if self.dock.shows_pinned() else []):
             groups[path.lower()] = win.Group(path, pinned=True)
-            program = shortcuts.program_of(path)
-            if shortcuts.web_app(path):
+            program, web = self.pin_of(path)
+            if web:
                 web_pins.append(path)
             elif program and program != path.lower():
                 program_pins.setdefault(program, path.lower())
@@ -976,6 +1032,28 @@ class AppsTile(Tile):
                     self.dock.fit_soon()
             self.bars.forget(set(keys) | set(self.leaving))
             self.update()
+
+    PIN_FRESH = 0.9              # s a pin's file is taken as it was: looked at once a tick, not for every notice
+
+    def pin_of(self, path: str) -> tuple[str, bool]:
+        """The program a pin's windows are of, and whether it is a web app's."""
+        now = time.monotonic()
+        kept = self.pins.get(path)
+        if kept is None or not 0 <= now - kept[0] < self.PIN_FRESH:
+            kept = self.pins[path] = (now, *shortcuts.pin(path))
+        return kept[1:]
+
+    SAMPLES = (('explorer.exe',), ('System32', 'notepad.exe'), ('System32', 'calc.exe'), ('System32', 'Taskmgr.exe'))
+
+    def sample(self) -> None:
+        """For the Widgets page: with no app open or pinned, three of Windows' own, since a strip
+        with nothing on it was a bare square."""
+        if self.groups:
+            return
+        root = os.environ.get('SystemRoot', r'C:\Windows')
+        paths = [path for path in (os.path.join(root, *name) for name in self.SAMPLES) if os.path.isfile(path)][:3]
+        self.groups = [win.Group(path, pinned=True) for path in paths]
+        self.keys = [path.lower() for path in paths]
 
     ICON = 0.62                  # an icon's share of its tile
 
@@ -1206,8 +1284,9 @@ class AppsTile(Tile):
             painter.setPen(Qt.NoPen)                     # clear tiles: no outline, only a fill on hover
         else:
             painter.setPen(QPen(look.c(look.edge), 1))
-        painter.setBrush(fill)
-        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        if fill.alpha() or lifted or not look.glass:
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         size = rect.width() * self.ICON
         rise = 0.0
         if key in self.hops:                           # away from the screen's edge, inside its tile
@@ -1319,9 +1398,12 @@ class AppsTile(Tile):
         if self.magnified():
             return                                       # the magnifier draws them, over the dock
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        asked = QRectF(self._asked)
         for entry, tile in self.placed():
             if entry.key in (self.dragged, self.landing):
                 continue                                 # in the lifted icon's hands
+            if not tile.adjusted(-2, -2, 2, 2).intersects(asked):
+                continue                                 # another app's tile alone is asked for (update_apps)
             self.paint_entry(painter, entry, tile)
 
     # -- rearranging icons: the one dragged is lifted off and follows the pointer, the others slide
@@ -2654,12 +2736,22 @@ class MediaTile(Tile):
         if not hasattr(self, 'beat'):
             self.beat = QTimer(self)
             self.beat.setInterval(self.FRAME_MS)
-            self.beat.timeout.connect(self.update)
+            self.beat.timeout.connect(self.update_bars)
         moving = self.playing() and motion.on() and not self.dock.testing
         if moving and not self.beat.isActive():
             self.beat.start()
         elif not moving and self.beat.isActive():
             self.beat.stop()
+
+    def bars_square(self) -> QRectF:
+        """The square the bars rise and fall in."""
+        side = self.height() * 0.4
+        middle = QRectF(self.rect()).center()
+        return QRectF(middle.x() - side / 2, middle.y() - side / 2, side, side)
+
+    def update_bars(self) -> None:
+        """Only the bars moved: the tile around them, and the glass under it, stay as painted."""
+        self.update(self.bars_square().toAlignedRect().adjusted(-1, -1, 1, 1))
 
     def hideEvent(self, event):
         if hasattr(self, 'beat'):
@@ -2674,15 +2766,13 @@ class MediaTile(Tile):
         if not self.playing():
             L.glyph(painter, rect, MUSIC, look.c(look.text), rect.height() * 0.36)
         else:
-            import math
             now = time.perf_counter() if (self.dock.testing is False and motion.on()) else 0.6
-            side = rect.height() * 0.4
+            square = self.bars_square()
+            side, left, bottom = square.width(), square.left(), square.bottom()
             bar = side / 5.2
             gap = (side - 4 * bar) / 3
-            left = rect.center().x() - side / 2
-            bottom = rect.center().y() + side / 2
             painter.setPen(Qt.NoPen)
-            painter.setBrush(L.ink(painter, QRectF(left, bottom - side, side, side), look.c(look.text)))
+            painter.setBrush(L.ink(painter, square, look.c(look.text)))
             for number, phase in enumerate(self.BARS):
                 level = 0.3 + 0.7 * (0.5 + 0.5 * math.sin(now * (5.2 + number * 0.9) + phase))
                 height = side * level
@@ -2728,8 +2818,8 @@ class VolumeTile(Tile):
         self.read()
 
     def read(self):
-        self.level = audio.volume()
-        self.muted = bool(audio.output_muted())
+        self.level, muted = audio.volume_and_mute()
+        self.muted = bool(muted)
         self.show_if_changed((self.level, self.muted))
 
     def tick(self):

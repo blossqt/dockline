@@ -40,7 +40,7 @@ def ringtone() -> str:
     return ''
 
 
-VOLUME = 40                        # percent, Settings > General > Timers (cfg alarm_volume)
+VOLUME = 40                        # percent, Settings > Time and weather (cfg alarm_volume)
 
 
 def gain(volume: float) -> float:

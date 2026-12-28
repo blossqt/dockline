@@ -391,6 +391,7 @@ class DockTests(Temp):
         tile.refresh()
         dock.layout().activate()
         panel = previews.Previews(tile)
+        self.addCleanup(panel.deleteLater)
         START = 777
         state = {'front': START, 'granted': True, 'covers': True}
         activated, escaped = [], []
@@ -1013,6 +1014,7 @@ class DockTests(Temp):
         tile.refresh()
         dock.layout().activate()
         panel = previews.Previews(tile)
+        self.addCleanup(panel.deleteLater)
         dock.testing = False                                       # animate, as on screen
         try:
             with mock.patch.object(previews.Previews, 'clear_shell', lambda self: None), \
@@ -3767,6 +3769,192 @@ class CentredTextTests(Temp):
             dock.deleteLater()
 
 
+class SettingsPagesTests(Temp):
+    """Settings' pages in order, each setting kept, and what depends on auto-hide."""
+
+    def setUp(self):
+        super().setUp()
+        from dockline.dock import Dock
+        from dockline.settings_window import SettingsWindow
+        cfg = Config(None)
+        cfg['widgets'] = ['start', 'clock']
+        self.dock = Dock(cfg, testing=True)
+        self.window = SettingsWindow(self.dock)
+
+    def tearDown(self):
+        self.window.close()
+        self.dock.close()
+        self.dock.deleteLater()
+        super().tearDown()
+
+    def switch(self, name):
+        from PySide6.QtWidgets import QCheckBox
+        return next(box for box in self.window.findChildren(QCheckBox) if box.text() == name)
+
+    def test_pages_in_order_and_widgets_opened_by_name(self):
+        self.assertFalse(self.window.picker.samples, 'opening General should not draw widget previews')
+        self.assertEqual(self.window.nav.titles(), ['General', 'Dock', 'Widgets', 'Time and weather', 'About'])
+        self.window.open_page('widgets')                       # as Dock.open_picker
+        self.assertIs(self.dock.picker, self.window.picker)
+        self.assertTrue(self.dock.editing)
+        self.window.open_page('time and weather')
+        self.assertIsNone(self.dock.picker)
+        self.assertFalse(self.dock.editing)
+
+    def test_previews_follow_the_visible_cards(self):
+        from PySide6.QtTest import QTest
+        from dockline.widgets import WIDGETS
+        self.window.show()
+        self.window.open_page('widgets')
+        picker = self.window.picker
+        QTest.qWait(200)
+        first = set(picker.samples)
+        self.assertIn(WIDGETS[0].ID, first)
+        self.assertNotIn(WIDGETS[-1].ID, first)
+        bar = picker.area.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        QTest.qWait(200)
+        self.assertIn(WIDGETS[-1].ID, picker.samples)
+        self.assertTrue(first < set(picker.samples))
+        picker.search.setText('no widget matches this phrase')
+        picker.search.clear()
+        self.window.open_page('general')
+        QTest.qWait(20)
+
+    def test_a_click_never_blanks_the_previews(self):
+        from unittest import mock
+        from PySide6.QtTest import QTest
+        from dockline import picker as pages
+        self.window.show()
+        self.window.open_page('widgets')
+        picker = self.window.picker
+        QTest.qWait(200)
+        first, paint = {}, pages._Choice.paintEvent
+
+        def seen(card, event):
+            first.setdefault(card.key, not card.picture.pixmap().isNull() or card.picture.isHidden())
+            paint(card, event)
+        with mock.patch.object(pages._Choice, 'paintEvent', seen):
+            for change in (lambda: picker.toggle('notes', True), self.dock.rebuild,
+                           lambda: picker.toggle('notes', False)):
+                first.clear()
+                change()                                       # each makes every card anew
+                QTest.qWait(50)
+                self.assertTrue(first and all(first.values()), first)
+
+    def test_a_preview_that_fails_leaves_no_gap(self):
+        from unittest import mock
+        from PySide6.QtTest import QTest
+        from dockline import picker as pages
+        picker = self.window.picker
+        with mock.patch.object(pages.WIDGETS[0], 'setup', side_effect=OSError):
+            self.window.show()
+            self.window.open_page('widgets')
+            QTest.qWait(200)
+        self.assertIsNone(picker.samples[pages.WIDGETS[0].ID])
+        card = picker.findChild(pages._Choice)
+        self.assertTrue(card.picture.isHidden())
+        picker.refresh()                                       # known to fail: hidden from the start
+        self.assertTrue(picker.area.widget().findChild(pages._Choice).picture.isHidden())
+
+    def test_every_choice_is_kept(self):
+        from unittest import mock
+        from PySide6.QtWidgets import QPushButton
+        cfg = self.dock.cfg
+        with mock.patch.object(self.dock, 'changed'):          # kept, without doing it to this PC
+            for name, key in (('Start with Windows', 'startup'), ('App badges', 'app_badges'),
+                              ('Hide the Windows taskbar', 'hide_taskbar'), ('Show the dock for alerts', 'alerts'),
+                              ('Show the dock for notifications', 'alert_notices'),
+                              ('Hide the dock automatically', 'autohide')):
+                before = cfg[key]
+                self.switch(name).click()
+                self.assertEqual(cfg[key], not before, name)
+            for words, key, value in (('Midnight', 'look', 'midnight'), ('Large', 'size', 'L'), ('Top', 'edge', 'top'),
+                                      ('24-hour', 'clock24', True), ('Fahrenheit', 'fahrenheit', True)):
+                next(b for b in self.window.findChildren(QPushButton, 'segment') if b.text() == words).click()
+                self.assertEqual(cfg[key], value, words)
+
+    def test_alerts_wait_for_auto_hide_and_keep_their_value(self):
+        shown = [self.switch('Show the dock for alerts'), self.switch('Show the dock for notifications')]
+        self.assertTrue(all(box.isEnabled() for box in shown))
+        self.window.autohide_box.click()
+        self.assertFalse(any(box.isEnabled() for box in shown))
+        self.assertTrue(all(box.isChecked() for box in shown))
+        self.assertTrue(self.dock.cfg['alerts'] and self.dock.cfg['alert_notices'])
+        self.window.autohide_box.click()
+        self.assertTrue(all(box.isEnabled() for box in shown))
+
+
+class PreviewTests(Temp):
+    """The Widgets page's samples: no word cut, and apps to see with none open or pinned."""
+
+    def setUp(self):
+        super().setUp()
+        from dockline.dock import Dock
+        from dockline.picker import Picker
+        cfg = Config(None)
+        cfg['widgets'], cfg['pinned'] = ['start'], []
+        self.dock = Dock(cfg, testing=True)
+        self.picker = Picker(self.dock, embedded=True)
+        self.picker.samples.clear()
+
+    def tearDown(self):
+        self.picker.deleteLater()
+        self.dock.close()
+        self.dock.deleteLater()
+        super().tearDown()
+
+    def test_size_change_redraws_cached_widget_samples(self):
+        from dockline.settings_window import SettingsWindow
+        from dockline.widgets import StartTile
+        window = SettingsWindow(self.dock)
+        self.addCleanup(window.deleteLater)
+        for size in ('S', 'L', 'S'):
+            with self.subTest(size):
+                window.set('size', size, 'size')
+                picture = window.picker.preview(StartTile)
+                self.assertIsNotNone(picture)
+                self.assertEqual(round(picture.height() / picture.devicePixelRatio()), self.dock.bar_height)
+                self.assertIs(picture, window.picker.preview(StartTile))
+
+    def test_samples_have_no_remove_badge_or_handle(self):
+        from dockline import widgets
+        self.dock.set_editing(False)
+        plain = [self.picker.preview(tile).toImage() for tile in (widgets.StartTile, widgets.WeatherTile)]
+        self.picker.samples.clear()
+        self.dock.set_editing(True)                              # as while the Widgets page is open
+        for tile, image in zip((widgets.StartTile, widgets.WeatherTile), plain):
+            self.assertEqual(self.picker.preview(tile).toImage(), image, tile.ID)
+
+    def test_words_are_not_cut(self):
+        from unittest import mock
+        from dockline import look, sysinfo, widgets
+        shown, text = [], look.text
+
+        def kept(painter, rect, value, color, pixels, weight=400, *args, **kwargs):
+            painter.setFont(look.font(pixels, weight))
+            shown.append((value, painter.fontMetrics().horizontalAdvance(value) <= int(rect.width())))
+            text(painter, rect, value, color, pixels, weight, *args, **kwargs)
+        with mock.patch.object(sysinfo, 'battery', return_value=(57, True)), mock.patch.object(look, 'text', kept):
+            for tile in (widgets.BatteryTile, widgets.WeatherTile):
+                shown.clear()
+                self.assertIsNotNone(self.picker.preview(tile))
+                last = dict(shown)                               # as last drawn, once wide enough
+                self.assertTrue(last and all(last.values()), last)
+
+    def test_apps_with_none_open_or_pinned(self):
+        from unittest import mock
+        from dockline import widgets
+        folder = self.folder / 'Windows'
+        (folder / 'System32').mkdir(parents=True)
+        for name in widgets.AppsTile.SAMPLES:
+            folder.joinpath(*name).write_bytes(b'')
+        with mock.patch.object(win, 'app_windows', return_value=[]), mock.patch.dict(os.environ, SystemRoot=str(folder)):
+            picture = self.picker.preview(widgets.AppsTile)
+        self.assertGreater(picture.width() / picture.devicePixelRatio(), 3 * self.dock.tile_height)
+        self.assertEqual(self.dock.cfg['pinned'], [])            # only drawn, never pinned
+
+
 class PaceTests(unittest.TestCase):
     """A paced window is drawn at most once a frame, however often it is asked (a 1000 Hz mouse over
     the apps asked hundreds of times a second: 65-88% of a core, 2026-12-13)."""
@@ -4403,6 +4591,89 @@ class BadgeTests(unittest.TestCase):
             self.assertEqual(int(user32.GetPropW(tray, badges.PROP) or 0), badges.taskbars_own(tray))
         finally:
             user32.SetPropW(tray, badges.PROP, before or badges.taskbars_own(tray))
+
+
+class LessWorkTests(Temp):
+    """The bar's regular work done once, not over again, with nothing to be seen of it (2026-12-27)."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, win, 'app_windows', win.app_windows)
+        self.addCleanup(setattr, win, 'window_strings', win.window_strings)
+        win.window_strings = lambda hwnd, keys: [''] * len(keys)       # no real windows are asked
+
+    def strip(self, titles=('One', 'Two', 'Three')):
+        self.open = {101 + i: title for i, title in enumerate(titles)}
+        self.looks = 0
+
+        def look(pid):
+            self.looks += 1
+            return [win.Window(hwnd, title, hwnd, rf'C:\a\{hwnd}.exe') for hwnd, title in self.open.items() if title]
+        win.app_windows = look
+        from dockline.dock import Dock
+        cfg = Config(None)
+        cfg['widgets'] = ['apps']
+        dock = Dock(cfg, testing=True)
+        strip = next(tile for tile in dock.tiles if tile.ID == 'apps')
+        strip.refresh()
+        self.looks = 0
+        return dock, strip
+
+    def titles(self, strip):
+        return [window.title for group in strip.groups for window in group.windows]
+
+    def test_a_title_alone_is_read_alone(self):
+        from unittest import mock
+        dock, strip = self.strip()
+        with mock.patch.object(win, 'foreground', lambda: strip.front), \
+                mock.patch.object(win, 'window_title', lambda hwnd: self.open.get(hwnd, '')):
+            kept = strip.groups[1].windows[0]
+            self.open[102] = 'Two, further on'
+            dock.shell_notice(win.HSHELL_REDRAW, 102)
+            strip.soon.timeout.emit()
+            self.assertEqual((self.titles(strip), self.looks), (['One', 'Two, further on', 'Three'], 0))
+            self.assertEqual(kept.title, 'Two')                    # open previews keep the title they came with
+            self.open[102] = ''                                    # its title gone: it leaves the strip
+            dock.shell_notice(win.HSHELL_REDRAW, 102)
+            strip.soon.timeout.emit()
+            self.assertEqual((self.titles(strip), self.looks), (['One', 'Three'], 1))
+            self.open[104] = 'New'                                 # one the strip has not, and one that opens
+            dock.shell_notice(win.HSHELL_REDRAW, 104)
+            strip.soon.timeout.emit()
+            self.open[101], self.open[105] = 'One more', 'Newer'
+            dock.shell_notice(win.HSHELL_WINDOWCREATED, 105)
+            dock.shell_notice(win.HSHELL_REDRAW, 101)
+            strip.soon.timeout.emit()
+            self.assertEqual((self.titles(strip), self.looks), (['One more', 'Three', 'New', 'Newer'], 3))
+
+    def test_one_app_moving_paints_its_tile_alone(self):
+        from unittest import mock
+        dock, strip = self.strip()
+        dock.fit()
+        dock.show()
+        APP.processEvents()
+        painted = []
+        entry = strip.paint_entry
+        with mock.patch.object(strip, 'paint_entry', lambda p, e, r, lifted=False: (painted.append(e.key), entry(p, e, r))):
+            strip.launch(strip.keys[1])
+            strip.animator.stop()
+            strip.repaint()
+            strip.hops.clear()
+            painted.clear()
+            strip.update_apps({strip.keys[1]})
+            strip.repaint(strip.rects()[1].toAlignedRect())
+            self.assertEqual(set(painted), {strip.keys[1]})
+            painted.clear()
+            strip.repaint()
+            self.assertEqual(painted, strip.keys)
+
+    def test_fonts_kept_are_not_shared(self):
+        from dockline import look
+        first = look.font(13, 600)
+        first.setPixelSize(40)
+        first.setItalic(True)
+        again = look.font(13, 600)
+        self.assertEqual((again.pixelSize(), again.italic(), int(again.weight())), (13, False, 600))
 
 
 if __name__ == '__main__':

@@ -99,10 +99,14 @@ def _render(folder: Path, offscreen: bool) -> int:
                 from .picker import Picker
                 from .settings_window import SettingsWindow
                 picker = Picker(dock)
+                picker.grab()                    # the cards draw their samples once they have been painted
+                app.processEvents()
                 picker.grab().save(str(folder / f'picker-{name}.png'))
                 settings = SettingsWindow(dock)
                 settings.grab().save(str(folder / f'settings-{name}.png'))
                 settings.open_page('widgets')
+                settings.grab()
+                app.processEvents()
                 settings.grab().save(str(folder / f'settings-widgets-{name}.png'))
             dock.deleteLater()
     print(f'rendered into {folder}; {failures} card failures')

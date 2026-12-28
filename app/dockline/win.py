@@ -349,6 +349,7 @@ def _store_app_pid(hwnd, frame_pid: int) -> int:
     return found[0]
 
 
+_TITLE_ROOM = 512             # letters read of a title at once; a longer one is asked for its length
 _APPS_FRESH = 0.5             # s a look at the open windows is good for, unless Windows said one changed
 _apps_seen: tuple[float, int, list] = (-1.0, 0, [])
 
@@ -374,26 +375,37 @@ def app_windows(own_pid: int) -> list[Window]:
 
 
 def _app_windows(own_pid: int) -> list[Window]:
+    """Asked of every window there is, hidden ones too (a few hundred), so its answers share one buffer
+    and one number, and a title is read in one call."""
     found: list[Window] = []
+    visible = user32.IsWindowVisible
+    text = ctypes.create_unicode_buffer(_TITLE_ROOM)
+    number = wintypes.DWORD()
+    to_number = ctypes.byref(number)
 
     def each(hwnd, _):
-        if not user32.IsWindowVisible(hwnd):
+        if not visible(hwnd):
             return True
         ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         app = ex & WS_EX_APPWINDOW
         if not app and (ex & WS_EX_TOOLWINDOW or ex & WS_EX_NOACTIVATE or user32.GetWindow(hwnd, GW_OWNER)):
             return True
-        title = window_title(hwnd)
+        length = user32.GetWindowTextW(hwnd, text, _TITLE_ROOM)
+        title = '' if length <= 0 else text.value if length < _TITLE_ROOM - 1 else window_title(hwnd)
         if not title:
             return True
-        cloaked = wintypes.DWORD()
-        dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
-        if cloaked.value:
+        number.value = 0
+        dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, to_number, 4)
+        if number.value:
             return True
-        cls = _class_name(hwnd)
+        text.value = ''
+        user32.GetClassNameW(hwnd, text, _TITLE_ROOM)
+        cls = text.value
         if cls in SKIP_CLASSES:
             return True
-        pid = window_pid(hwnd)
+        number.value = 0
+        user32.GetWindowThreadProcessId(hwnd, to_number)
+        pid = number.value
         if pid == own_pid:
             return True
         if cls == 'ApplicationFrameWindow':

@@ -17,8 +17,9 @@ from __future__ import annotations
 
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QModelIndex, QObject, QPersistentModelIndex, QPoint,
-                            QPropertyAnimation, QRectF, QSize, Qt, QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QLinearGradient, QPainter, QPen, QPixmap, QShortcut
+                            QPropertyAnimation, QRect, QRectF, QSize, Qt, QVariantAnimation, Signal)
+from PySide6.QtGui import (QColor, QFont, QIcon, QKeySequence, QLinearGradient, QPainter, QPaintEvent, QPen, QPixmap,
+                           QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLayout,
                                QScrollArea, QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout,
@@ -110,9 +111,19 @@ def section(title: str) -> tuple[QFrame, QVBoxLayout]:
     return frame, layout
 
 
+class _Form(QFormLayout):
+    """Qt gives a name at most 7/4 of the height it asks for, and a theme.Label asks only for its
+    letters': beside a box it fell short of the row, and its letters sat above the box's middle."""
+
+    def addRow(self, *row) -> None:
+        if len(row) == 2 and isinstance(row[0], QLabel):
+            row[0].setMinimumHeight(24)
+        super().addRow(*row)
+
+
 def form() -> QFormLayout:
     """Settings with a name before each, in a section: the names in a column on the left."""
-    rows = QFormLayout()
+    rows = _Form()
     rows.setContentsMargins(0, 0, 0, 0)
     # a name the row's height, its letters centred in it (theme.Label) and so level with the
     # box's words beside it: centred by the layout, a name with a g sat high
@@ -163,7 +174,8 @@ class _SwitchRow(QWidget):
     box: QCheckBox
 
     def event(self, event):
-        if event.type() in (QEvent.ParentChange, QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide):
+        if type(event) is not QPaintEvent and event.type() in (QEvent.ParentChange, QEvent.Move, QEvent.Resize,
+                                                               QEvent.Show, QEvent.Hide):
             self._place()
         return super().event(event)
 
@@ -253,13 +265,29 @@ def indent(line: QLabel) -> None:
     line.setContentsMargins(0, 0, 0, 0)
 
 
+class _PageTitle(theme.Label):
+    """A page's title, trimmed as if it held every kind of letter. Trimmed to its own (theme.Label),
+    "Appearance" was taller than "General", and the title and all under it moved a few pixels from
+    page to page."""
+
+    def _ink(self, text, width):
+        return super()._ink('Abdgjy', width)
+
+
+def page_title(text: str) -> QLabel:
+    """A settings page's title: its letters stand at one height on every page."""
+    line = _PageTitle(text)
+    line.setFont(theme.serif(21))
+    return line
+
+
 def page(title: str, about: str = '') -> tuple[QWidget, QVBoxLayout]:
     """A page: its title, and a line about it if it needs one."""
     widget = QWidget()
     layout = QVBoxLayout(widget)
     layout.setContentsMargins(4, 4, 4, 4)
     layout.setSpacing(ITEMS)                    # its title, its sections: even
-    layout.addWidget(heading(title, 21))
+    layout.addWidget(page_title(title))
     if about:
         layout.addWidget(label(about, SMALL, role='dim', wrap=True))
     return widget, layout
@@ -381,15 +409,17 @@ class Nav(QWidget):
             p.setBrush(QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 10))
             p.drawRoundedRect(QRectF(8, 8 + self._hover * self.ROW + 2, width, self.ROW - 4), 8, 8)
         pill = paint_pill(p, QRectF(8, 8 + self._at * self.ROW + 2, width, self.ROW - 4), self._moving)
+        asked = event.region()              # the flower under the window changes a part of it: only the marks and names there
+        body = theme.font(BODY)             # one weight: the pill shows the page chosen, and words don't shift
         for index, (mark, title) in enumerate(self._items):
-            row = QRectF(8, 8 + index * self.ROW, width, self.ROW)
-            selected = index == self._current
-            draw_mark(p, QRectF(row.left() + 14, row.top(), 24, row.height()), mark,
-                      QColor(theme.ink()) if selected else c.dim, 18)
-            p.setPen(c.text)
-            p.setFont(theme.font(BODY))       # one weight: the pill shows the page chosen, and words don't shift
-            theme.draw_line(p, QRectF(row.left() + 46, row.top(), row.width() - 50, row.height()),
-                            Qt.AlignLeft, title)
+            top = 8 + index * self.ROW
+            if asked.intersects(QRect(8 + 14, top, 24, self.ROW)):
+                draw_mark(p, QRectF(8 + 14, top, 24, self.ROW), mark,
+                          QColor(theme.ink()) if index == self._current else c.dim, 18)
+            if asked.intersects(QRect(8 + 46, top, width - 46, self.ROW)):
+                p.setPen(c.text)
+                p.setFont(body)
+                theme.draw_line(p, QRectF(8 + 46, top, width - 50, self.ROW), Qt.AlignLeft, title)
         p.end()
 
 
@@ -410,17 +440,24 @@ def paint_pill(p: QPainter, pill: QRectF, moving: float = 0.0) -> QRectF:
 COUNT = Qt.UserRole + 70        # a sidebar row's count, shown at its right; none for no count
 
 
+# asked for each row of a sidebar painted: looked up by name once, which is slow in PySide
+_ICON, _TICKED, _OVER = Qt.DecorationRole, Qt.CheckStateRole, QStyle.State_MouseOver.value
+
+
 class _SideRows(QStyledItemDelegate):
     """A sidebar's rows drawn as the settings windows' pages are: a row of Nav's height, its icon
     in a column (pink while chosen), its name bold while chosen, a faint tint under the pointer;
     a row that can't be chosen is a heading over the rows below it (or, empty, a gap)."""
 
-    HEADING = 32
+    def __init__(self, view, compact=False):
+        super().__init__(view)
+        self.heading_height = 26 if compact else 32
+        self.row_height = 32 if compact else Nav.ROW
 
     def sizeHint(self, option, index):
         if not index.flags() & Qt.ItemIsEnabled:
-            return QSize(10, self.HEADING if index.data() else 8)
-        return QSize(10, Nav.ROW)
+            return QSize(10, self.heading_height if index.data() else 8)
+        return QSize(10, self.row_height)
 
     def paint(self, p, option, index):
         # On glass a row is kept as a picture once drawn (text on a see-through window is drawn
@@ -428,13 +465,13 @@ class _SideRows(QStyledItemDelegate):
         if not theme.glass_on():
             self._draw(p, QRectF(option.rect), option, index)
             return
-        view = option.widget
-        icon = index.data(Qt.DecorationRole)
+        view, rect = option.widget, option.rect
+        icon = index.data(_ICON)
         ratio = view.devicePixelRatioF() if view is not None else 1.0
         key = (str(index.data() or ''), index.flags().value, view is not None and view.currentIndex() == index,
-               bool(option.state & QStyle.State_MouseOver), index.data(Qt.CheckStateRole) == Qt.Checked,
+               option.state.value & _OVER, index.data(_TICKED) == Qt.Checked,
                icon.cacheKey() if isinstance(icon, QIcon) else None, str(index.data(COUNT)),
-               option.rect.width(), option.rect.height(), ratio, id(theme.colors()), theme.ink())
+               rect.width(), rect.height(), ratio, id(theme.colors()), theme.ink())
         row = _rows.get(key)
         if row is None:
             if len(_rows) > 300:
@@ -562,11 +599,11 @@ class _SidePill(QObject):
         return False
 
 
-def sidebar(view: QAbstractItemView) -> None:
+def sidebar(view: QAbstractItemView, *, compact: bool = False) -> None:
     """Give a list down a window's side the settings windows' look: rows of the same height and
     type, headings over them (rows that can't be chosen), counts at the right (COUNT), and the
     pill sliding to the row chosen. A checkable row that can't be chosen shows a tick."""
-    view.setItemDelegate(_SideRows(view))
+    view.setItemDelegate(_SideRows(view, compact))
     view.setMouseTracking(True)
     view.viewport().setAttribute(Qt.WA_Hover)
     view.setFrameShape(QFrame.NoFrame)

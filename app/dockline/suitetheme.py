@@ -47,12 +47,12 @@ from __future__ import annotations
 
 import collections
 import ctypes
-import re
 import itertools
 import json
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -65,16 +65,17 @@ from functools import wraps
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation,
                             QRect, QRectF, QSize, QSizeF, Qt, QSequentialAnimationGroup, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QGuiApplication, QImage, QImageIOHandler, QImageReader, QLinearGradient,
-                           QFontMetricsF, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion,
+                           QFontMetricsF, QPaintDevice, QPaintEngine, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion,
                            QTextLayout, QTransform)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QAbstractSpinBox, QApplication, QCheckBox,
                                QComboBox, QSlider,
                                QDialog, QFrame, QGraphicsEffect, QLabel,
                                QGraphicsOpacityEffect, QLineEdit, QMainWindow, QMenuBar, QProgressBar, QProxyStyle,
-                               QPushButton, QScrollArea, QStackedWidget, QStatusBar, QStyle, QToolBar, QToolButton, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QStackedWidget, QStatusBar, QStyle, QStyleOption, QStyleOptionButton, QStyleOptionToolButton,
+                               QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 __all__ = ['ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install', 'Colors', 'is_dark', 'mode_of', 'in_mode', 'FLOWER_READ', 'veil',
-           'colors', 'ink', 'Words', 'words', 'draw_words', 'colors_at', 'font', 'serif', 'paint_shadow', 'card_style', 'primary_ink', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
+           'colors', 'ink', 'Words', 'words', 'draw_words', 'forget_words', 'colors_at', 'font', 'serif', 'paint_shadow', 'card_style', 'primary_ink', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
            'glass_on', 'frost', 'paint_glass', 'css', 'fade_in', 'LOOKS', 'look',
            'glass_clear', 'CLEAR_DEFAULT', 'CLEAR_FORMER_MOST',
            'motion_on', 'forget_retired_choices', 'MODES', 'mode', 'set_mode', 'app_mode', 'restyle',
@@ -151,7 +152,96 @@ def draw_line(painter: QPainter, rect, flags, text: str) -> None:
     """One line of text in rect, aligned across as flags say, its letters centred in rect's height
     (baseline()) whatever flags say of the height."""
     flags = (int(flags) & ~int(Qt.AlignVertical_Mask)) | int(Qt.AlignVCenter)
-    painter.drawText(*line_rect(QFontMetricsF(painter.font()), QRectF(rect), flags, text), text)
+    draw_text(painter, *line_rect(QFontMetricsF(painter.font()), QRectF(rect), flags, text), text)
+
+
+_told: list | None = None     # the texts asked for while a button's drawing is written down (_draw_once())
+_laid: dict = {}          # text broken into lines and shaped, by text, font, flags and width (draw_text())
+_LAID_MOST = 400          # a kilobyte or two each
+_WRAP, _ONE_LINE = int(Qt.TextWordWrap), int(Qt.TextSingleLine)
+_RIGHT, _MIDDLE, _HALFWAY = int(Qt.AlignRight), int(Qt.AlignHCenter), int(Qt.AlignVCenter)
+_LAID_FLAGS = (int(Qt.AlignLeft) | _RIGHT | _MIDDLE | int(Qt.AlignTop) | _HALFWAY | _WRAP | _ONE_LINE
+               | int(Qt.AlignAbsolute) | int(Qt.TextForceLeftToRight) | int(Qt.TextExpandTabs))
+_RIGHT_TO_LEFT = re.compile('[\u0590-\u08ff\u200f\u202b\u202e\u2067\ufb1d-\ufdff\ufe70-\ufeff\U00010800-\U00010fff\U0001e800-\U0001efff]').search
+_MNEMONICS = int(Qt.TextShowMnemonic) | int(Qt.TextHideMnemonic)
+
+
+def draw_text(painter: QPainter, rect: QRectF, flags: int, text: str) -> None:
+    """painter.drawText(rect, flags, text), its lines kept from the last time. Qt breaks a text into
+    lines and shapes it anew at each drawText, three quarters of the time that takes, and the words
+    over the flower are drawn ten times a second. Drawn here at the very places drawText draws
+    them; what this doesn't know (other flags, '&' marking a letter) is left to it."""
+    if _told is not None:
+        _told.append((QRectF(rect), flags, text, painter.font(), painter.pen()))
+        return
+    key = (text, painter.font(), flags, rect.width() if flags & _WRAP else 0)
+    kept = _laid.get(key)
+    if kept is None:
+        if len(_laid) >= _LAID_MOST:
+            _laid.clear()
+        kept = _laid[key] = _lay_out(painter, rect, flags, text)
+    layout, width, height, lines = kept
+    if layout is None:
+        painter.drawText(rect, flags, text)
+        return
+    left, top = _beside(flags, rect.width() - width, rect.height() - height)
+    x, y = rect.x() + left, rect.y() + top
+    inside = rect.contains(QRectF(x, y, width, height))
+    if not inside:
+        painter.save()
+        painter.setClipRect(rect, Qt.IntersectClip)
+    if lines is None:
+        layout.draw(painter, QPointF(x, y))
+    else:                           # each in the middle, or at the right, by its own width
+        for line, across in lines:
+            line.draw(painter, QPointF(rect.x() + _beside(flags, rect.width() - across, 0)[0], y))
+    if not inside:
+        painter.restore()
+
+
+def _lay_out(painter: QPainter, rect: QRectF, flags: int, text: str) -> tuple:
+    """A text's lines as drawText lays them out, their width and height, and, for words not at the
+    left, each line with its own width; no lines where drawText has to draw it."""
+    left_to_qt = None, 0, 0, None
+    if not text or flags & ~(_LAID_FLAGS | _MNEMONICS) or flags & _MNEMONICS and '&' in text \
+            or '\x9c' in text or '\t' in text or not text.isascii() and _RIGHT_TO_LEFT(text):
+        return left_to_qt
+    font = painter.font()
+    lines = text.replace('\r', ' ').replace('\n', ' ' if flags & _ONE_LINE else '\u2028')
+    layout = QTextLayout(lines, font)
+    option = layout.textOption()
+    option.setTextDirection(Qt.LeftToRight)
+    layout.setTextOption(option)
+    layout.setCacheEnabled(True)
+    leading = QFontMetricsF(font).leading()
+    width, height, each = 0.0, -leading, []
+    layout.beginLayout()
+    while (line := layout.createLine()).isValid():
+        line.setLineWidth(rect.width() if flags & _WRAP else 0x01000000)
+        height = math.ceil(height + leading)
+        line.setPosition(QPointF(0, height))
+        height += line.ascent() + line.descent()
+        width = max(width, line.naturalTextWidth())
+        each.append((line, line.horizontalAdvance()))
+    layout.endLayout()
+    for spare in (0, 1):            # laid out from right to left, or by a Qt that does it otherwise: its to draw
+        room = QRectF(0, 0, rect.width(), rect.height() + spare)
+        at = _beside(flags, room.width() - width, room.height() - height)
+        if painter.boundingRect(room, flags, text) != QRectF(*at, width, height):
+            return left_to_qt
+    return layout, width, height, each if flags & (_RIGHT | _MIDDLE) else None
+
+
+def forget_words() -> None:
+    """Let go of every text kept so as to be drawn again quickly: an app's that was locked, say."""
+    _laid.clear()
+    _rises.clear()
+
+
+def _beside(flags: int, across: float, down: float) -> tuple[float, float]:
+    """How much of the room beside a text and under it goes at its left and over it, by its flags."""
+    return (across if flags & _RIGHT else across / 2 if flags & _MIDDLE else 0,
+            down / 2 if flags & _HALFWAY else 0)
 
 
 class SuiteStyle(QProxyStyle):
@@ -180,6 +270,8 @@ class SuiteStyle(QProxyStyle):
         out = super().polish(target)
         if isinstance(target, _WHEEL_VALUES):
             target.installEventFilter(_wheels())
+        if hasattr(target, _ONCE):
+            delattr(target, _ONCE)              # styled anew
         if isinstance(target, QAbstractScrollArea):
             # Listen only on viewports and value controls, not every widget in the app.
             try:
@@ -193,15 +285,18 @@ class SuiteStyle(QProxyStyle):
 
     def drawItemText(self, painter, rect, flags, palette, enabled, text, role=QPalette.NoRole):
         """A button's, a box's or a check box's words: one line centred in its height has its
-        letters centred (baseline()), not its line's box."""
-        if text and int(flags) & int(Qt.AlignVCenter) and not int(flags) & int(Qt.TextWordWrap) and '\n' not in text:
-            # drawn here, at a fractional top: QCommonStyle's whole-pixel rectangle rounds the
-            # baseline as much as a pixel off
-            room, flags = line_rect(QFontMetricsF(painter.font()), QRectF(rect), flags, text.replace('&&', '&'))
+        letters centred (baseline()), not its line's box. Other words are drawn as Qt's styles do."""
+        one_line = flags & _HALFWAY and not flags & _WRAP and '\n' not in text
+        if text and (one_line or enabled):
+            room = QRectF(rect)
+            if one_line:
+                # drawn here, at a fractional top: QCommonStyle's whole-pixel rectangle rounds the
+                # baseline as much as a pixel off
+                room, flags = line_rect(QFontMetricsF(painter.font()), room, flags, text.replace('&&', '&'))
             painter.save()
             if role != QPalette.NoRole:
                 painter.setPen(QPen(palette.brush(role), painter.pen().widthF()))
-            painter.drawText(room, flags, text)
+            draw_text(painter, room, flags, text)
             painter.restore()
             return
         super().drawItemText(painter, rect, flags, palette, enabled, text, role)
@@ -676,7 +771,10 @@ def veil() -> QColor:
 def _acrylic_like() -> QColor:
     """Windows' Acrylic over the screen softened, near enough: mostly its tint, a little of what is
     behind showing through."""
-    return QColor(44, 44, 44, 205) if is_dark() else QColor(250, 250, 250, 190)
+    # The normal veil is painted over this too. Respect the transparency setting
+    # instead of covering the blurred scene with a second nearly opaque layer.
+    alpha = max(50, _clear_scaled(120 if is_dark() else 105))
+    return walled(QColor(44, 44, 44, alpha) if is_dark() else QColor(250, 250, 250, alpha))
 
 
 WALL_SHARE = 0.5          # how far the glass's tint leans to the wallpaper's hue, at its own lightness
@@ -1269,17 +1367,33 @@ class Label(QLabel):
         base = self.contentsRect().top() + self._down() - top + metrics.ascent()
         return base - rise(metrics, line), base
 
+    def _painted_kept(self) -> tuple:
+        """Where its lines are painted and with which flags (None: by QLabel), found once for each
+        text, font and size: a paint asks for as little as it can, as the flower under a window's
+        words has each painted ten times a second."""
+        key = (self.text(), self.font(), self.contentsRect(), self.width(), self.alignment(), self.wordWrap(),
+               self.textFormat(), self.devicePixelRatioF())
+        if self.__dict__.get('_painted_key') != key:
+            top, bottom = self._trims(self._width())
+            if not (top or bottom):
+                self._painted_at = None, 0
+            else:
+                flags = int(self.alignment() & ~Qt.AlignVertical_Mask) | int(Qt.AlignTop)
+                if self.wordWrap():
+                    flags |= int(Qt.TextWordWrap)
+                self._painted_at = self.contentsRect().adjusted(0, self._down_kept() - top, 0, bottom), flags
+            self._painted_key = key
+        return self._painted_at
+
     def paintEvent(self, event):
-        top, bottom = self._trims(self._width())
-        if not (top or bottom):
+        room, flags = self._painted_kept()
+        if room is None:
             return super().paintEvent(event)
         painter = QPainter(self)
-        room = self.contentsRect().adjusted(0, self._down_kept() - top, 0, bottom)
-        flags = int(self.alignment() & ~Qt.AlignVertical_Mask) | int(Qt.AlignTop)
-        if self.wordWrap():
-            flags |= int(Qt.TextWordWrap)
-        self.style().drawItemText(painter, room, flags, self.palette(), self.isEnabled(), self.text(),
-                                  self.foregroundRole())
+        if self.isEnabled():            # what drawItemText comes to: the painter has the label's own font and colour
+            draw_text(painter, QRectF(room), flags, self.text())
+        else:
+            self.style().drawItemText(painter, room, flags, self.palette(), False, self.text(), self.foregroundRole())
         painter.end()
 
 
@@ -1973,8 +2087,30 @@ def restyle(widget: QWidget, make) -> None:
 
 
 def _restyle_now(widget: QWidget) -> None:
+    before = [(part, part.font()) for part in widget.findChildren(QWidget)]
     with mode_of(widget):
         widget.setStyleSheet(widget._suite_restyle())
+    _keep_fonts(before)
+
+
+def _keep_fonts(before: list) -> None:
+    """Styled a second time, a widget takes the app's font (9 pt) and no longer its window's (10 pt
+    in most): Qt lets one with a style sheet inherit none. All words shrank so about two seconds after
+    each start, as the wallpaper's colour came in (2026-12-28). Each whose font changed is given the
+    one it had inherited, every time, as Qt takes it away again with the next; what its style sheet
+    says of the font still goes before it."""
+    for part, was in before:
+        try:
+            now = part.font()
+            if now.families() == was.families() and now.pointSizeF() == was.pointSizeF():
+                continue
+            above = part
+            while not above.isWindow() and not above.testAttribute(Qt.WA_SetFont):
+                above = above.parentWidget()
+            if above is not part and above.testAttribute(Qt.WA_SetFont):
+                part.setFont(above.font())
+        except RuntimeError:            # gone meanwhile
+            continue
 
 
 def on_restyle(callback) -> None:
@@ -2170,7 +2306,7 @@ def _refrost_all() -> None:
         if window.property(_FROSTED) and window.isVisible():
             if not _frameless(window):
                 window.setPalette(_glass_palette(window.palette()))
-            if _screen_glass(window):
+            if _screen_glass(window) and _painted(window):
                 _follow(window)
                 _watch_around(window, start=True)
             else:
@@ -2183,9 +2319,9 @@ def _refrost_all() -> None:
 
 class _Frosting(QObject):
     """Watches the glass windows: glass as each is shown, then its animations - and, under a framed
-    one's contents, the veil, which Qt leaves unpainted on a see-through window, and its rim, its
-    bend and its light. A frameless one's glass, and a framed one's rim, is taken from the screen
-    as it opens, and follows it as it moves or changes size."""
+    one's contents, the veil, which Qt leaves unpainted on a see-through window. A frameless one's
+    glass is taken from the screen as it opens, and follows it as it moves or changes size; of a
+    framed one's the screen is taken once, as it opens, for the glass it opens over (_bridge)."""
 
     def eventFilter(self, obj, event):
         kind = event.type()
@@ -2209,10 +2345,14 @@ class _Frosting(QObject):
         elif kind == QEvent.Show:
             _place(obj)
             _stop_unpainted(obj)
-            if _screen_glass(obj):
+            # A framed window back from the taskbar is on screen already: a shot would show the window
+            # itself, and for over a second it lay over that rather than its glass (2026-12-28)
+            restored = event.spontaneous() and not _frameless(obj)
+            if _screen_glass(obj) and not restored:
                 _capture(obj)                       # not on screen yet: what is behind it, as it is
-                _watch_around(obj, start=True)
-            if glass_on() and not _frameless(obj):
+                if _painted(obj):
+                    _watch_around(obj, start=True)
+            if glass_on() and not _frameless(obj) and not restored:
                 _bridge(obj)
             if glass_on():
                 _apply_glass(obj)
@@ -2231,13 +2371,13 @@ class _Frosting(QObject):
             _stop_live(obj)
             _watch_around(obj, stop=True)
             _let_go(obj)
-        elif kind in (QEvent.Move, QEvent.Resize) and obj.isVisible() and _screen_glass(obj):
+        elif kind in (QEvent.Move, QEvent.Resize) and obj.isVisible() and _painted(obj) and _screen_glass(obj):
             gliding = getattr(obj, '_suite_gliding', False)
             if not gliding and not _waiting_for_paint(obj):
                 _follow(obj)
             # A gliding window keeps the glass it had, drawn from its own corner, so a move alone
             # changes nothing in it: repainting it whole each frame of the glide only made frames late.
-            if _painted(obj) and not (gliding and kind == QEvent.Move):
+            if not (gliding and kind == QEvent.Move):
                 obj.update()
         elif kind == QEvent.ChildAdded and obj.isVisible():
             QTimer.singleShot(0, obj, lambda: _animate_parts(obj))
@@ -2264,11 +2404,13 @@ _BRIDGE_HOLD, _BRIDGE_FADE = 1200, 350    # ms: how long a frosted window's own 
 def _bridge(window: QWidget) -> None:
     """Windows takes about a second to bring a newly shown frosted window's Acrylic up, and until
     then the window is only its veil over what is behind - far too clear. So it opens over frosted
-    glass of its own, made from the shot of the screen behind it its rim took as it opened (before
-    it was on screen), which fades away as the Acrylic comes."""
+    glass of its own, made from the shot of the screen behind it taken as it opened (before it was
+    on screen: _capture), which fades away as the Acrylic comes. The shot is let go here: nothing
+    else of a framed window is made from it, and it is some 5 MB for as long as the window is open."""
     shot = getattr(window, '_suite_shot', None)
     if shot is None:
         return
+    window._suite_shot = None
     g, at, dpr = window.geometry(), window._suite_shot_at, shot.devicePixelRatio()
     part = shot.copy(QRect(round((g.x() - at.x()) * dpr), round((g.y() - at.y()) * dpr),
                            round(g.width() * dpr), round(g.height() * dpr)))
@@ -2313,7 +2455,11 @@ def _bridge_from(window: QWidget, shot: QPixmap) -> None:
             w._suite_veiled = None
             w.update()
 
-    QTimer.singleShot(_BRIDGE_HOLD, fade)
+    # A window reopened from the tray already has its DWM backdrop. Avoid holding
+    # a still image over it for the entire cold-start interval.
+    warm = getattr(window, '_suite_bridge_shown', False)
+    window._suite_bridge_shown = True
+    QTimer.singleShot(80 if warm else _BRIDGE_HOLD, fade)
 
 
 def _paint_veiled_bridge(painter, window: QWidget, tint: QColor) -> bool:
@@ -2447,9 +2593,25 @@ def _place(window: QWidget) -> None:
     except OSError:
         return
     before = window.geometry()
-    if window.restoreGeometry(saved) and not any(s.availableGeometry().intersects(window.frameGeometry())
-                                                  for s in QGuiApplication.screens()):
+    if not window.restoreGeometry(saved):
+        return
+    frame = window.frameGeometry()
+    screens = [s.availableGeometry() for s in QGuiApplication.screens()]
+    if not any(room.intersects(frame) for room in screens):
         window.setGeometry(before)      # its screen is gone
+    elif window.property('_suite_fit_saved_height') and not (window.isMaximized() or window.isFullScreen()):
+        room = max(screens, key=lambda r: r.intersected(frame).width() * r.intersected(frame).height())
+        _fit_saved_height(window, room)
+
+
+def _fit_saved_height(window: QWidget, room: QRect) -> None:
+    """Recover an oversized frame saved on a taller screen, retaining its monitor and width."""
+    frame = window.frameGeometry()
+    if frame.height() <= room.height():
+        return
+    chrome = max(0, frame.height() - window.height())
+    window.resize(window.width(), max(window.minimumHeight(), room.height() - chrome))
+    window.move(frame.left(), room.top())
 
 
 def _remember_place(window: QWidget) -> None:
@@ -2489,8 +2651,12 @@ def _frosting() -> _Frosting:
 #
 # Those later shots are taken on a thread of the glass's own (_Grabber): Windows takes several
 # milliseconds over each, which a window being dragged would otherwise spend waiting, frame after
-# frame, and its dragging would stutter. A framed window repaints only its rim as it is dragged
-# (_update_rim) - the rest of it does not change - and gauges its tint again once it settles.
+# frame, and its dragging would stutter.
+#
+# All of that is a frameless window's. A framed one has Windows' Acrylic, and nothing of it is drawn
+# from the screen but the glass it opens over (_bridge): the screen is taken once, as it opens. It
+# was watched and followed too, for a rim and a tint it no longer has: over a wallpaper that moves
+# that was some ten shots a second, each blurred and gauged, for a picture nobody saw (2026-12-27).
 #
 # Something being dragged (a file, say) has its image drawn by Windows under the cursor, above
 # everything, and a shot catches it: the glass would show a copy of it frozen, then trailing the
@@ -2516,8 +2682,8 @@ def _painted(window: QWidget) -> bool:
 
 
 def _screen_glass(window: QWidget) -> bool:
-    """Whether a window's glass is made from the screen: a frameless one's, and a framed one's rim,
-    which bends in what lies beyond its edges."""
+    """Whether a window's glass is made from the screen: a frameless one's (_painted), all the while
+    it is open, and the glass a framed one opens over (_bridge)."""
     return glass_on() and bool(window.property(_FROSTED))
 
 
@@ -2602,7 +2768,7 @@ def _capture(window: QWidget) -> None:
             covered = window.frameGeometry().adjusted(-_SHADOW, -_SHADOW, _SHADOW, _SHADOW)
         clean = _clean(image, got, want, _drag_images(_native(screen, got)), covered,
                        kept_clear=desktop is not None, desktop=desktop)
-        _took(window, *_made(clean, want, want, _BLUR, framed, True, margin),
+        _took(window, *_made(clean, want, want, _BLUR, framed, not framed, margin),    # Acrylic: no tint to gauge
               clean=None if framed else clean)
 
 
@@ -2763,8 +2929,8 @@ def _heal(shot, parts: list) -> QImage:
 
 def _took(window: QWidget, shot, at: QPoint, tone: tuple | None, clean: QImage | None = None,
           fresh: bool = False) -> None:
-    """A window has a new shot for its glass (a framed one keeps it for the glass it opens over,
-    _bridge). A pop-up keeps the shot as it was before it was softened
+    """A window has a new shot for its glass (a framed one, for the glass it opens over: _bridge,
+    which lets it go). A pop-up keeps the shot as it was before it was softened
     (clean), to fill its next one in from where it is (_clean)."""
     if isinstance(shot, QImage):
         shot = QPixmap.fromImage(shot)
@@ -2802,45 +2968,42 @@ def _logical_window(hwnd: int, origin: QPoint, dpr: float) -> QRect | None:
 
 
 def _capture_later(window: QWidget, final: bool) -> bool:
-    """Take what is behind a window again, on the glass's own thread, and show it when it comes. A
-    framed window's tint is gauged again only from the last one (final), once it has settled, so
-    as it is dragged only its rim repaints; a frameless window repaints whole anyway. False if a
-    shot for the window is on its way already."""
+    """Take what is behind a frameless window again, on the glass's own thread, and show it when it
+    comes. False if a shot for the window is on its way already. (Never a framed one's: it shows
+    nothing of the screen once it is open.)"""
     where = None if quiet_now() else _where(window)
     if where is None:
         if final:
             _stop_live(window)
         return True
     screen, got, want, margin = where
-    blur, framed = _BLUR, not _painted(window)
-    tone = final or not framed
     dpr, origin = screen.devicePixelRatio(), screen.geometry().topLeft()
     native = _native(screen, got)
-    hwnd = 0 if framed else int(window.winId())
+    hwnd = int(window.winId())
     now_box = window.frameGeometry()
     prev_box = getattr(window, '_suite_box', None) or now_box
     window._suite_box = now_box
     box = prev_box.united(now_box)
     before, before_at = getattr(window, '_suite_clean', None), getattr(window, '_suite_clean_at', None)
     kept_clear = bool(window.property(_KEPT_CLEAR))
-    desktop = desktop_under(screen, native) if kept_clear and not framed else None
+    desktop = desktop_under(screen, native) if kept_clear else None
+    # One that keeps a single tint, its words changing instead (own_words), has nothing to gauge for.
+    tone = not window.property(_OWN_WORDS) or bool(window.property(_OWN_MODE))
     ref = weakref.ref(window)
 
     def make(image):
-        covered = None
-        if not framed:
-            live_box = _logical_window(hwnd, origin, dpr)
-            both = box.united(live_box) if live_box is not None else box
-            covered = both.adjusted(-_SHADOW, -_SHADOW, _SHADOW, _SHADOW)
+        live_box = _logical_window(hwnd, origin, dpr)
+        both = box.united(live_box) if live_box is not None else box
+        covered = both.adjusted(-_SHADOW, -_SHADOW, _SHADOW, _SHADOW)
         clean = _clean(image, got, want, _drag_images(native), covered, before, before_at, kept_clear, desktop)
-        return _made(clean, want, want, blur, framed, tone, margin), None if framed else clean
+        return _made(clean, want, want, _BLUR, False, tone, margin), clean
 
     def then(made):
         w = ref()
         if w is None or not w.isVisible():
             return
         if made is not None:
-            _took(w, *made[0], clean=made[1], fresh=final and not framed)
+            _took(w, *made[0], clean=made[1], fresh=final)
         if final and not _live(w):
             _stop_live(w)
 
@@ -3228,7 +3391,7 @@ def _window_around(window: QWidget) -> list | None:
 
 
 def _watch_around(window: QWidget, start: bool = False, stop: bool = False) -> None:
-    """Now and then a still window looks at the strips of screen around it; when they change,
+    """Now and then a still frameless window looks at the strips of screen around it; when they change,
     what is behind it most likely did too (another window came up, a page scrolled), and it takes
     the screen behind it again."""
     timer = getattr(window, '_suite_watch', None)
@@ -3567,7 +3730,9 @@ class _Light(QObject):
     def eventFilter(self, obj, event):
         kind = event.type()
         if kind == QEvent.Paint:
-            return self._paint(obj, event)
+            return self._paint(obj, event) or _paint_once(obj, event.region())
+        if kind in _NEW_LOOK and hasattr(obj, _ONCE):
+            delattr(obj, _ONCE)
         if kind == QEvent.MouseButtonPress and _fades(obj):
             self._after_menu(obj)
         if not motion_on() or isinstance(obj, QLineEdit) or not _fades(obj):
@@ -3653,6 +3818,333 @@ class _Light(QObject):
         except (AttributeError, RuntimeError, TypeError):
             return False
         return _paint_fade(obj, state, QPainter(obj))
+
+
+# A style sheet's button or card is drawn from thirteen shapes: its ground, four edges and two arcs at
+# each corner, every one a path cut into spans, though all that changes from one frame of the flower
+# under it to the next is what is behind it. At rest it is drawn from kept pictures of them: laid over
+# each other in as many pictures as have no pixel in common, not in one, as blending two see-through
+# layers first and the ground after rounds otherwise than one by one. Compared once, on noise, with
+# what its style draws: one that differs in a single pixel is left to the style.
+
+_ONCE = '_suite_once'       # a widget's look, how often and since when it was painted so, and its steps and words
+_NEW_LOOK = {QEvent.StyleChange, QEvent.FontChange, QEvent.PaletteChange, QEvent.EnabledChange,
+             QEvent.LayoutDirectionChange, QEvent.Hide}
+_ONCE_AFTER = 3, 0.5        # paints alike, and s, before its pictures are made: not for a look just passing by
+_ONCE_EVERY = 0.05          # s between one widget's pictures being made (a millisecond or two) and the next's
+_SPOTS = bytes([0]) + bytes([255]) * 255
+_BARE = Qt.WA_NoSystemBackground
+_once_made = 0.0
+_kinds: dict = {}           # by class: which of Qt's widgets it is painted as (_paint_once())
+_pixels: dict = {}          # by scale: what has a painter draw on the screen's own pixels
+
+
+def _kind_once(cls):
+    """Which of Qt's widgets one of this class is painted as, if it is one to keep: not one that
+    paints itself (a card may: this is its ground)."""
+    kind = next((k for k in (QPushButton, QCheckBox, QToolButton) if issubclass(cls, k)), None)
+    if kind is not None:
+        return kind if cls.paintEvent is kind.paintEvent else None
+    return QFrame if issubclass(cls, QFrame) else None
+
+
+def _paint_once(obj, region: QRegion) -> bool:
+    """Paint a button or a box (True), or a card's ground, from its kept pictures, if it is one to
+    keep and at rest."""
+    cls = type(obj)
+    kind = _kinds.get(cls, 0)
+    if kind == 0:
+        kind = _kinds[cls] = _kind_once(cls)
+    if kind is None:
+        return False
+    # Qt has painted a card's ground before this is asked: once it is kept, Qt is told not to
+    card = kind is QFrame
+    if card and (obj.isWindow() or obj.autoFillBackground()):
+        return False
+    bare = card and obj.testAttribute(_BARE)
+    ratio = obj.devicePixelRatioF()
+    painter = QPainter(obj)
+    pixels = _pixels.get(ratio)
+    if pixels is None:
+        pixels = _pixels[ratio] = QTransform.fromScale(1 / ratio, 1 / ratio)
+    painter.setWorldTransform(pixels)
+    place = painter.deviceTransform()
+    x, y, scale = place.dx(), place.dy(), place.m11()
+    look = (x, y, scale, ratio, obj.size(), obj.isEnabled(), obj.underMouse(), obj.hasFocus(), obj.isActiveWindow())
+    if not card:
+        icon = kind.icon(obj)           # asked of Qt's class: an app's own button may keep a part under that name
+        look += (kind.text(obj), obj.isDown(), obj.isChecked(), None if icon.isNull() else (icon.cacheKey(), obj.iconSize()))
+        if kind is QPushButton:
+            look += obj.isDefault(), obj.isFlat(), kind.menu(obj) is None
+        elif kind is QToolButton:
+            look += obj.toolButtonStyle(), obj.arrowType(), kind.menu(obj) is None, obj.autoRaise()
+        elif kind is QCheckBox:
+            with mode_of(obj):
+                look += obj.property(_TICK), obj.checkState(), is_dark(), glass_on(), _switches(obj)    # drawn by SuiteStyle
+    kept = getattr(obj, _ONCE, None)
+    if kept is None or kept[0] != look:
+        kept = [look, 0, time.perf_counter(), None]
+        setattr(obj, _ONCE, kept)
+    drawn = kept[3]
+    if drawn is None:
+        kept[1] += 1
+        now = time.perf_counter()
+        if kept[1] >= _ONCE_AFTER[0] and now - kept[2] > _ONCE_AFTER[1] and now - _once_made > _ONCE_EVERY:
+            kept[3] = ()                        # left to its style, if this fails too
+            try:
+                if scale == 1 == place.m22():
+                    drawn = kept[3] = _draw_once(obj, kind, ratio, x, y)
+            except Exception:  # noqa: BLE001 - only a quicker way to the same picture
+                import traceback
+                traceback.print_exc()
+    if drawn and (bare or not card):
+        _lay(painter, *drawn, _AS_IS, region)
+    elif bare:
+        painter.resetTransform()
+        _as_styled(obj, kind, painter)
+    painter.end()
+    if card and bare != bool(drawn):
+        obj.setAttribute(_BARE, not bare)
+    return bool(drawn) and not card
+
+
+_AS_IS = QTransform()
+
+
+def _lay(painter: QPainter, steps: list, words: list, back: QTransform, region: QRegion | None = None) -> None:
+    for within, pictures in steps:
+        if region is None or within is None or region.intersects(within):
+            for at, picture in pictures:
+                if isinstance(picture, QPixmap):
+                    painter.drawPixmap(at, picture)
+                else:
+                    painter.fillRect(at, picture)
+    painter.setWorldTransform(back)
+    for rect, flags, text, letters, pen in words:
+        painter.setFont(letters)
+        painter.setPen(pen)
+        draw_text(painter, rect, flags, text)
+
+
+class _Strokes(QPaintEngine):
+    """Writes down what is drawn on it, shape by shape, to be drawn again."""
+
+    def __init__(self):
+        super().__init__(QPaintEngine.AllFeatures)
+        self.shapes, self.strange = [], False       # strange: something it can't draw again
+
+    def begin(self, _device) -> bool:
+        return True
+
+    def end(self) -> bool:
+        return True
+
+    def type(self):
+        return QPaintEngine.User
+
+    def updateState(self, _state) -> None:
+        pass
+
+    def _note(self, draw) -> None:
+        p = self.painter()
+        self.strange |= p.hasClipping() or bool(_told)      # words are drawn last
+        ways = [(p.pen(), p.brush())]
+        if p.pen().style() != Qt.NoPen and p.brush().style() != Qt.NoBrush:
+            ways = [(QPen(Qt.NoPen), p.brush()), (p.pen(), QBrush())]           # Qt fills it, then lays its line over
+        for pen, brush in ways:
+            self.shapes.append((draw, pen, brush, p.brushOrigin(), p.renderHints(), p.opacity(), p.worldTransform()))
+
+    def drawPath(self, path) -> None:
+        path = QPainterPath(path)
+        self._note(lambda p: p.drawPath(path))
+
+    def drawRects(self, rects, *_) -> None:
+        rects = [type(r)(r) for r in rects]
+        self._note(lambda p: p.drawRects(rects))
+
+    def drawPixmap(self, rect, pixmap, part) -> None:
+        rect, pixmap, part = QRectF(rect), QPixmap(pixmap), QRectF(part)
+        self._note(lambda p: p.drawPixmap(rect, pixmap, part))
+
+    def _other(self, *_) -> None:
+        self.strange = True
+
+    drawEllipse = drawImage = drawLines = drawPoints = drawPolygon = drawTextItem = drawTiledPixmap = _other
+
+
+class _Paper(QPaintDevice):
+    """A page for _Strokes, as a widget's own."""
+
+    def __init__(self, widget: QWidget):
+        super().__init__()
+        self.engine, self._widget = _Strokes(), widget
+
+    def paintEngine(self):
+        return self.engine
+
+    def metric(self, which) -> int:
+        return self._widget.metric(which)
+
+
+def _as_styled(widget, kind, painter: QPainter, size: QSize | None = None) -> None:
+    """What Qt's own paintEvent of a button or a box does, or Qt for a card's ground, on any painter:
+    set as Qt sets a widget's own (words beside an icon, and the icon itself, come out otherwise)."""
+    painter.setLayoutDirection(widget.layoutDirection())
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, kind is not QFrame)       # QStylePainter's
+    painter.setFont(widget.font())
+    painter.setPen(QPen(widget.palette().brush(widget.foregroundRole()), 1))
+    if kind is QToolButton:
+        option = QStyleOptionToolButton()
+        widget.initStyleOption(option)
+        widget.style().drawComplexControl(QStyle.CC_ToolButton, option, painter, widget)
+        return
+    if kind is QFrame:
+        option = QStyleOption()
+        option.initFrom(widget)
+        option.rect = QRect(QPoint(0, 0), size or widget.size())
+        widget.style().drawPrimitive(QStyle.PE_Widget, option, painter, widget)
+        return
+    option = QStyleOptionButton()
+    widget.initStyleOption(option)
+    widget.style().drawControl(QStyle.CE_CheckBox if kind is QCheckBox else QStyle.CE_PushButton, option, painter, widget)
+
+
+def _draw_once(widget, kind, ratio: float, x: float, y: float) -> tuple:
+    """What to draw a widget with as it is now, x and y pixels into its window: steps and words.
+    Nothing if its shapes can't be told apart, or don't come to what the style draws."""
+    global _told, _once_made
+    _once_made = time.perf_counter()
+    size = tried = widget.size()
+    if kind is QFrame and ratio * 4 % 1:
+        return ()               # a scale of one's own, 110% say: a small card's far edges fall otherwise than a large one's
+    if kind is QFrame:          # a card's middle is all alike: drawn small, and compared at a size that is quick to
+        size, tried = _small(size), _small(size, 40)        # (a large one whole took a tenth of a second)
+    paper = _Paper(widget)
+    painter = QPainter(paper)
+    QWidget.initPainter(widget, painter)    # a style sheet's bold is the painter's first font made bold: else the app's, not its own
+    _told = words = []
+    try:
+        _as_styled(widget, kind, painter, size)
+    finally:
+        _told = None
+        painter.end()
+    if not paper.engine.shapes or paper.engine.strange or any('&' in text for _, _, text, _, _ in words):     # Alt underlines a letter
+        return ()
+    # Drawn where it is in the window, as Qt rounds a gradient by that too: on a page as large as the
+    # window as far as there, of which only the part under the button is ever touched
+    left, top = math.floor(x), math.floor(y)
+    moved = QTransform.fromTranslate(round(x / ratio), round(y / ratio))
+
+    def covered(of: QSize) -> QRect:
+        width, height = math.ceil(of.width() * ratio) + 2, math.ceil(of.height() * ratio) + 2
+        return QRect(left, top, width + -width % 4, height)     # no bytes at a line's end that belong to no pixel
+    whole = covered(tried)
+    page = QImage(left + whole.width(), top + whole.height(), QImage.Format_ARGB32_Premultiplied)
+    if page.isNull():                   # all of it outside the window
+        return ()
+
+    def on_page(part: QRect, draw, ground=None) -> QImage:
+        page.setDevicePixelRatio(1)
+        p = QPainter(page)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(part, Qt.transparent)
+        if ground is not None:
+            p.drawImage(part.topLeft(), ground)
+        p.end()
+        page.setDevicePixelRatio(ratio)
+        p = QPainter(page)
+        QWidget.initPainter(widget, p)
+        p.setWorldTransform(moved)
+        draw(p)
+        p.end()
+        return page.copy(part)
+
+    layers = []                         # each a picture, and where it has a pixel drawn
+    for shape in paper.engine.shapes:
+        def draw(p):
+            again, pen, brush, origin, hints, opacity, turned = shape
+            p.setPen(pen)
+            p.setBrush(brush)
+            p.setBrushOrigin(origin)
+            p.setRenderHints(hints)
+            p.setOpacity(opacity)
+            p.setWorldTransform(turned * moved)
+            again(p)
+        picture = on_page(covered(size), draw)
+        picture.setDevicePixelRatio(1)
+        cover = picture.convertToFormat(QImage.Format_Alpha8)
+        spots = int.from_bytes(bytes(cover.constBits()).translate(_SPOTS))
+        if not spots:
+            continue
+        above = max((n + 1 for n, (_, taken) in enumerate(layers) if taken & spots), default=0)
+        if above == len(layers):
+            layers.append((picture, spots))
+        else:
+            p = QPainter(layers[above][0])
+            p.drawImage(0, 0, picture)
+            p.end()
+            layers[above] = layers[above][0], layers[above][1] | spots
+    if not layers and kind is QFrame:   # what is drawn is outside the window: a card scrolled away
+        return ()
+    layers = [picture for picture, _ in layers]
+    at = QPointF(left - x, top - y)
+
+    def steps(of: QSize) -> list:
+        if of == size:
+            return [(None, [(at, QPixmap.fromImage(picture)) for picture in layers])]
+        return _in_parts(layers, paper.engine.shapes[0][2].color(), at, size, of, ratio)
+
+    def ours(p):
+        p.setWorldTransform(QTransform.fromScale(1 / ratio, 1 / ratio) * moved)
+        _lay(p, steps(tried), words, moved)
+    dots = os.urandom(whole.width() * whole.height() * 4)       # held: a picture made of bytes only borrows them
+    noise = QImage(dots, whole.width(), whole.height(), QImage.Format_ARGB32).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    same = on_page(whole, ours, noise) == on_page(whole, lambda p: _as_styled(widget, kind, p, tried), noise)
+    return (steps(widget.size()), words) if same else ()
+
+
+_CORNER = 23                # how much of a card's corner is a picture: its bend is 18 at most
+
+
+def _small(size: QSize, room: int = 0) -> QSize:
+    """A card as small as its corners allow, and that much room, its far edges between the screen's
+    pixels as they are."""
+    least = 2 * _CORNER + 6 + room
+    return QSize(*(n if n < least + 4 else least + (n - least) % 4 for n in (size.width(), size.height())))
+
+
+def _in_parts(layers: list, ground: QColor, at: QPointF, small: QSize, size: QSize, ratio: float) -> list:
+    """A card's steps, from its small self: its corners as they are, its edges stretched, and its
+    ground, one colour, filled in between (a picture of it all is a megabyte and more). A card that
+    isn't so fails the comparison."""
+    near, edge = math.ceil(_CORNER * ratio), math.ceil(ratio) + 1
+    spans = []                          # along and down: where each part is in the small one, and in the card
+    for less, whole, end in ((small.width(), size.width(), layers[0].width()), (small.height(), size.height(), layers[0].height())):
+        more, last = round((whole - less) * ratio), math.floor((less - 1) * ratio) - 1
+        spans.append({'corner': ((0, near), (0, near)), 'far corner': ((near + 2, end), (near + 2 + more, end + more)),
+                      'edge': ((0, edge), (0, edge)), 'far edge': ((last, end), (last + more, end + more)),
+                      'middle': ((near, near + 1), (near, near + 2 + more)),
+                      'inside': (None, (edge, last + more)), 'over': (None, (edge, near)), 'under': (None, (near + 2 + more, last + more))})
+    steps = []
+    for along, down in (('middle', 'over'), ('inside', 'middle'), ('middle', 'under'),
+                        ('corner', 'corner'), ('far corner', 'corner'), ('corner', 'far corner'), ('far corner', 'far corner'),
+                        ('middle', 'edge'), ('middle', 'far edge'), ('edge', 'middle'), ('far edge', 'middle')):
+        (source_x, x), (source_y, y) = spans[0][along], spans[1][down]
+        place = QRect(QPoint(x[0], y[0]), QPoint(x[1] - 1, y[1] - 1))
+        if place.isEmpty():
+            continue
+        there = QRectF(at + place.topLeft(), place.size())
+        pictures = [(there, ground)]
+        if source_x and source_y:
+            source = QRect(QPoint(source_x[0], source_y[0]), QPoint(source_x[1] - 1, source_y[1] - 1))
+            pictures = []
+            for layer in layers:
+                part = layer.copy(source).scaled(place.size())
+                if not part.isNull() and any(bytes(part.constBits())):
+                    pictures.append((there.topLeft(), QPixmap.fromImage(part)))
+        within = QRectF(there.x() / ratio, there.y() / ratio, there.width() / ratio, there.height() / ratio)
+        steps.append((within.toAlignedRect(), pictures))
+    return steps
 
 
 def _fades(obj) -> bool:
@@ -3951,9 +4443,15 @@ def _animate_parts(window: QWidget) -> None:
         if not box.property('_suite_ticks'):
             box.setProperty('_suite_ticks', True)
             box.toggled.connect(lambda on, b=box: _tick(b, on))
+            box.installEventFilter(_lights())
     for kind in (QPushButton, QToolButton, QLineEdit):
         for widget in window.findChildren(kind):
             _light(widget)
+    for card in window.findChildren(QFrame):
+        if not isinstance(card, (QLabel, QAbstractScrollArea, QStackedWidget)) and not card.property('_suite_kept') \
+                and not card.testAttribute(_BARE):
+            card.setProperty('_suite_kept', True)
+            card.installEventFilter(_lights())
     for view in window.findChildren(QAbstractItemView):
         _by_pixel(view)
     for bar in window.findChildren(QProgressBar):

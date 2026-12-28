@@ -15,7 +15,7 @@ What it does in the taskbar's place:
 - AI usage trackers (AI Limits, Claude, ChatGPT and Gemini) showing remaining allowance and reset timers from your existing local sign-ins, with live updates as you use them.
   Claude's card also shows usage credits and what Claude Code's use on this PC would cost at API
   prices, this session and this week.
-- Settings > Backup exports and imports every setting, pinned shortcuts included.
+- Settings > General > Backup exports and imports every setting, pinned shortcuts included.
 - Previews on hover (and on a click on an app with several windows), close above the dock; resting on
   one shows that window alone (Windows' own live preview). Moving along the dock, they glide from app
   to app; in the Glass style they are frosted like the cards. Start or Search covering them closes, so

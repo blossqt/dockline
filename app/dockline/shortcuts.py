@@ -113,9 +113,12 @@ EXPLORER = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'explorer.exe')
 def program_of(path: str) -> str:
     """The program whose windows belong on a pin, lowercase; '' when none can be told.
     File Explorer's own pin names no file (a shell folder), and Explorer windows belong on it."""
-    shortcut = read(path)
+    return _program(read(path))
+
+
+def _program(shortcut: Shortcut) -> str:
     target = shortcut.target
-    if not target and Path(path).stem.lower() in ('file explorer', 'explorer'):
+    if not target and Path(shortcut.path).stem.lower() in ('file explorer', 'explorer'):
         target = EXPLORER
     if not target.lower().endswith('.exe'):
         return ''
@@ -125,7 +128,17 @@ def program_of(path: str) -> str:
 def web_app(path: str) -> bool:
     """A browser's installed web app (its shortcut starts the browser with --app-id): the browser's
     own windows belong elsewhere."""
-    arguments = read(path).arguments.lower()
+    return _web(read(path))
+
+
+def pin(path: str) -> tuple[str, bool]:
+    """program_of() and web_app() of a pin, its file looked at once."""
+    shortcut = read(path)
+    return _program(shortcut), _web(shortcut)
+
+
+def _web(shortcut: Shortcut) -> bool:
+    arguments = shortcut.arguments.lower()
     return '--app-id=' in arguments or '--app=' in arguments
 
 

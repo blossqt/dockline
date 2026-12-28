@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QIcon, QPainter,
                            QPainterPath, QPen, QPixmap)
+
+from . import suitetheme
 
 # Neutral colours (the person's wish): white on dark and near-black on light for what is chosen,
 # rings and bars. The suite's pink stays in the app's icon only.
@@ -73,15 +75,46 @@ def icon_family() -> str:
     return _icon_family
 
 
+_fonts: dict = {}              # each font made once: a copy keeps the font Windows found for it
+
+
 def font(pixels: float, weight: int = 400) -> QFont:
-    result = QFont('Segoe UI Variable Text')
-    result.setPixelSize(max(1, round(pixels)))
-    result.setWeight(QFont.Weight(weight))
-    try:
-        result.setFeature(QFont.Tag.fromString('tnum'), 1)      # figures of one width
-    except (AttributeError, TypeError):
-        pass
-    return result
+    key = max(1, round(pixels)), int(weight)
+    kept = _fonts.get(key)
+    if kept is None:
+        kept = QFont('Segoe UI Variable Text')
+        kept.setPixelSize(key[0])
+        kept.setWeight(QFont.Weight(weight))
+        try:
+            kept.setFeature(QFont.Tag.fromString('tnum'), 1)      # figures of one width
+        except (AttributeError, TypeError):
+            pass
+        _fonts[key] = kept
+    return QFont(kept)
+
+
+_metrics: dict = {}
+
+
+def metrics(pixels: float, weight: int = 400) -> QFontMetricsF:
+    """font()'s measures, for figures measured on every frame they roll (motion.Roll)."""
+    key = max(1, round(pixels)), int(weight)
+    kept = _metrics.get(key)
+    if kept is None:
+        kept = _metrics[key] = QFontMetricsF(font(pixels, weight))
+    return kept
+
+
+_glyph_fonts: dict = {}
+
+
+def glyph_font(pixels: float) -> QFont:
+    size = max(1, round(pixels))
+    kept = _glyph_fonts.get(size)
+    if kept is None:
+        kept = _glyph_fonts[size] = QFont(icon_family())
+        kept.setPixelSize(size)
+    return kept
 
 
 def rgba(value) -> str:
@@ -161,19 +194,43 @@ def words_at(painter: QPainter, rect: QRectF, color: QColor):
     return _shade(painter, rect, color, role)
 
 
-def _words_behind(painter: QPainter, rect: QRectF):
-    """suitetheme.Words for rect of the bar's tile being painted - None off the glass bar."""
-    from PySide6.QtCore import QPoint
-    from . import suitetheme
-    device = PAINTING
-    if device is None:
-        return None
+# What is under PAINTING (ground), looked up once as Tile.paintEvent begins rather than for each of the
+# tile's words and marks (every app has two); None: looked up as it is asked for.
+GROUND: tuple | None = None
+_WORDS_KEPT = 600              # places whose words are kept, for the glass as it is
+
+
+def ground(device) -> tuple:
+    """The bar's window, the tile's place on it and the words found so far for its glass as it is
+    (its picture, its tint, light or dark: any of them changed, they are found again)."""
     window = device.window()
     if not window.property(suitetheme._OWN_WORDS) or getattr(window, '_suite_shot', None) is None:
+        return None, 0, 0, None
+    corner = device.mapTo(window, QPoint(0, 0))
+    lens = suitetheme._lens_for(window) if suitetheme._screen_glass(window) else None
+    if lens is None:
+        return window, corner.x(), corner.y(), {}
+    glass = lens.cacheKey(), suitetheme._frost_fill(window).rgba(), suitetheme.is_dark()
+    kept = getattr(window, '_words_kept', None)
+    if kept is None or kept[0] != glass or len(kept[1]) > _WORDS_KEPT:
+        kept = window._words_kept = (glass, {})
+    return window, corner.x(), corner.y(), kept[1]
+
+
+def _words_behind(painter: QPainter, rect: QRectF):
+    """suitetheme.Words for rect of the bar's tile being painted - None off the glass bar."""
+    if PAINTING is None:
+        return None
+    window, x, y, kept = GROUND or ground(PAINTING)
+    if window is None:
         return None
     seen = painter.transform().mapRect(QRectF(rect))
-    corner = device.mapTo(window, QPoint(0, 0))
-    return suitetheme.words(window, seen.translated(corner.x(), corner.y()))
+    seen.translate(x, y)
+    place = seen.getRect()
+    words = kept.get(place)
+    if words is None:
+        words = kept[place] = suitetheme.words(window, seen)
+    return words
 
 
 TRACK_READ = 0.24     # how strong an empty ring's or bar's track shows on the glass bar, at the least
@@ -236,8 +293,7 @@ def weather_mark(painter: QPainter, rect: QRectF, kind: str, color: QColor, pixe
     smaller and raised, over slanted drops, flakes or a bolt, in a stroke of its weight. (Segoe Fluent
     Icons has no glyph for them, and each showed as an empty box.)"""
     centre = rect.center()
-    f = QFont(icon_family())
-    f.setPixelSize(max(1, round(pixels * 0.86)))
+    f = glyph_font(pixels * 0.86)
     cloud = QRectF(rect).translated(0, -pixels * 0.17)
     stroke = max(1.0, pixels * 0.075)
     marks = QPainterPath()
@@ -278,13 +334,27 @@ def glyph(painter: QPainter, rect: QRectF, name: str, color: QColor, pixels: flo
     if name in DRAWN:
         weather_mark(painter, rect, name, color, pixels)
         return
-    f = QFont(icon_family())
-    f.setPixelSize(max(1, round(pixels)))
-    painter.setFont(f)
+    painter.setFont(glyph_font(pixels))
     color, words = words_at(painter, rect, color)
     _outline(painter, rect, Qt.AlignCenter, G.get(name, name), words)
     painter.setPen(color)
     painter.drawText(rect, Qt.AlignCenter, G.get(name, name))
+
+
+def _line(painter: QPainter, rect: QRectF, value: str, align) -> tuple:
+    """A line of words laid out in rect in the painter's font: the words that fit, where they go
+    and the space their letters take, and how much wider rect should be for all of them."""
+    metrics = painter.fontMetrics()
+    shown = metrics.elidedText(value, Qt.ElideRight, int(rect.width()))
+    short = metrics.horizontalAdvance(value) + 1 - int(rect.width()) if shown != value else 0
+    # centred in its height by its letters, not its line's box (suitetheme.baseline)
+    metrics = QFontMetricsF(painter.font())
+    rect, align = suitetheme.line_rect(metrics, QRectF(rect), align, shown)
+    return shown, rect, align, metrics.boundingRect(rect, int(align), shown), short
+
+
+_lines: dict = {}              # the bar's own lines as last laid out: a tile's gauge or bars moving paints
+_LINES_KEPT = 300              # the same words in the same place on every frame
 
 
 def text(painter: QPainter, rect: QRectF, value: str, color: QColor, pixels: float, weight: int = 400,
@@ -294,13 +364,19 @@ def text(painter: QPainter, rect: QRectF, value: str, color: QColor, pixels: flo
     if family:
         chosen.setFamily(family)
     painter.setFont(chosen)
-    metrics = painter.fontMetrics()
-    shown = metrics.elidedText(value, Qt.ElideRight, int(rect.width()))
-    # centred in its height by its letters, not its line's box (suitetheme.baseline)
-    from . import suitetheme
-    metrics = QFontMetricsF(painter.font())
-    rect, align = suitetheme.line_rect(metrics, QRectF(rect), align, shown)
-    color, words = words_at(painter, metrics.boundingRect(rect, int(align), shown), color)   # what is behind its letters
+    if PAINTING is None or family:
+        shown, rect, align, letters, short = _line(painter, rect, value, align)
+    else:
+        key = value, rect.getRect(), chosen.pixelSize(), int(weight), int(align)
+        line = _lines.get(key)
+        if line is None:
+            if len(_lines) >= _LINES_KEPT:
+                _lines.clear()
+            line = _lines[key] = _line(painter, rect, value, align)
+        shown, rect, align, letters, short = line
+    if short and getattr(PAINTING, '_preview', False):          # a sample on the Widgets page: made wider
+        PAINTING._short = max(PAINTING._short, short)
+    color, words = words_at(painter, letters, color)            # what is behind its letters
     _outline(painter, rect, align, shown, words)
     painter.setPen(color)
     painter.drawText(rect, align, shown)

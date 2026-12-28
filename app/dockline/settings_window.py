@@ -1,4 +1,4 @@
-"""Settings: appearance, dock size and edge, clock, weather location, the taskbar and startup.
+"""Settings: startup, pinned apps and backup; the dock, its widgets, time and weather.
 
 Laid out as Hanami's and the other suite apps' settings are (suitesettings.SettingsFrame): the
 suite's glass with its faint blossom, the pages down the left with icons and a pink bar sliding to
@@ -62,6 +62,14 @@ class _Rows(QGridLayout):
         self.addWidget(field, row, 1, Qt.AlignVCenter)
 
 
+def _line_up(*forms: _Rows) -> None:
+    """The fields of a page's sections in one column: each section's names as wide as the widest."""
+    wide = max(form.itemAtPosition(row, 0).widget().sizeHint().width()
+               for form in forms for row in range(form.rowCount()) if form.itemAtPosition(row, 0) is not None)
+    for form in forms:
+        form.setColumnMinimumWidth(0, wide)
+
+
 def _button(words: str, slot) -> QPushButton:
     button = QPushButton(words)
     button.setCursor(Qt.PointingHandCursor)
@@ -112,9 +120,9 @@ class _Reveal(QObject):
 
 
 class SettingsWindow(QWidget):
-    PAGES = [('gear', 'General'), ('palette', 'Appearance'), ('clock', 'Clock and weather'), ('grid', 'Widgets'),
+    PAGES = [('gear', 'General'), ('window', 'Dock'), ('grid', 'Widgets'), ('clock', 'Time and weather'),
              ('info', 'About')]
-    WIDGETS_PAGE = 3
+    WIDGETS_PAGE = [title for _, title in PAGES].index('Widgets')      # opened by name (Dock.open_picker)
 
     def __init__(self, dock):
         super().__init__(None, Qt.Window)
@@ -126,7 +134,7 @@ class SettingsWindow(QWidget):
         if not dock.testing:
             theme.frost(self, backdrop=BACKDROP)      # the suite's glass, as Hanami's settings
             theme.closes_on_escape(self)
-        self.resize(940, 680)
+        self.resize(940, 700)                          # the Dock page, whole
         self.page_index = 0
         self.picker = None
         self.found = _Found()
@@ -138,7 +146,7 @@ class SettingsWindow(QWidget):
         self.frame = frame
         self.nav, self.pages = frame.nav, frame.pages
         self.reveals = []
-        for (mark, title), make in zip(self.PAGES, (self.general, self.appearance, self.clock_page, None,
+        for (mark, title), make in zip(self.PAGES, (self.general, self.dock_page, None, self.time_page,
                                                     self.about)):
             if make is None:
                 from .picker import Picker
@@ -156,34 +164,12 @@ class SettingsWindow(QWidget):
     # ------------------------------------------------------------------ pages
 
     def general(self, layout: QVBoxLayout) -> None:
-        box_frame, box = section('Starting up')
-        self.switch(box, 'Start with Windows', 'startup', 'startup', 'Dockline starts when you sign in.')
-        layout.addWidget(box_frame)
-
-        box_frame, box = section('The Windows taskbar')
-        self.hide_box = self.switch(box, 'Hide the Windows taskbar', 'hide_taskbar', 'taskbar',
-                                    'The taskbar and its notification area are hidden while Dockline runs and '
-                                    'return when it quits.')
-        self.switch(box, 'Hide the dock automatically', 'autohide', 'autohide',
-                    'The dock appears when the pointer reaches the edge of the screen, except over '
-                    'full-screen apps.')
-        self.switch(box, 'Show the dock for alerts', 'alerts', 'alerts',
-                    'A hidden dock appears briefly when an app requests attention or a timer ends.')
-        self.switch(box, 'Show the dock for notifications', 'alert_notices', 'alerts',
-                    'Applies to apps with notification banners on in Windows Settings.')
-        self.switch(box, 'Show app badges', 'app_badges', 'clock',
-                    'Unread counts and status icons apps put on their taskbar button, such as Discord\'s, WhatsApp\'s or Outlook\'s.')
-        box.addWidget(note('On more than one display, Dockline follows the Windows taskbar settings '
-                           '"Show my taskbar on all displays" and "Show my taskbar apps on".'))
-        layout.addWidget(box_frame)
-
-        box_frame, box = section('Timers')
-        self.alarm_slider(box)
+        box_frame, box = section('Startup')
+        self.switch(box, 'Start with Windows', 'startup', 'startup')
         layout.addWidget(box_frame)
 
         box_frame, box = section('Pinned apps')
-        pins_note = note('Adds the apps pinned to the Windows taskbar to the dock. Programs and shortcuts '
-                         'dragged onto the dock are pinned too.')
+        pins_note = note('Programs and shortcuts dragged onto the dock are also pinned.')
 
         def import_now():
             added = self.dock.import_taskbar_pins()
@@ -199,18 +185,22 @@ class SettingsWindow(QWidget):
         box_frame, box = section('Backup')
         row = QHBoxLayout()
         row.setSpacing(8)
-        row.addWidget(_button('Export settings', self.export_settings))
-        row.addWidget(_button('Import settings', self.import_settings))
+        row.addWidget(_button('Export settings…', self.export_settings))
+        row.addWidget(_button('Import settings…', self.import_settings))
         row.addStretch(1)
         box.addLayout(row)
-        self.backup_note = note('Includes the widgets and their order, pinned apps, style, AI preferences, '
-                                'weather location and notes.')
+        self.backup_note = note('Includes widgets, pinned apps and notes.')
         box.addWidget(self.backup_note)
         layout.addWidget(box_frame)
 
-    def appearance(self, layout: QVBoxLayout) -> None:
+        row = QHBoxLayout()                              # not a setting: under them, in no section
+        row.addWidget(_button('Quit Dockline', QApplication.instance().quit))
+        row.addStretch(1)
+        layout.addLayout(row)
+
+    def dock_page(self, layout: QVBoxLayout) -> None:
         cfg = self.cfg
-        box_frame, box = section('The dock')
+        box_frame, box = section('Appearance')
         rows = _Rows()
         rows.addRow(label('Style'), self.choice([(k, L.LOOKS[k].label) for k in L.STYLES], cfg['look'],
                                                 lambda v: self.set('look', v, 'look')))
@@ -219,34 +209,48 @@ class SettingsWindow(QWidget):
         rows.addRow(label('Position'), self.choice([('bottom', 'Bottom'), ('top', 'Top')], cfg['edge'],
                                                    lambda v: self.set('edge', v, 'edge')))
         box.addLayout(rows)
-        box.addWidget(note('Glass transparency, light or dark, and animations are set for the whole suite in '
-                           'Hanami: Settings > Appearance.'))
+        self.switch(box, 'App badges', 'app_badges', 'clock',
+                    'Unread counts and status icons from apps such as Discord, WhatsApp and Outlook.')
+        box.addWidget(note('Light or dark mode is set in Hanami: Settings > General.'))
         layout.addWidget(box_frame)
 
-    def clock_page(self, layout: QVBoxLayout) -> None:
+        box_frame, box = section('Behaviour')
+        self.hide_box = self.switch(box, 'Hide the Windows taskbar', 'hide_taskbar', 'taskbar',
+                                    'Includes the notification area. Both return when Dockline quits.')
+        self.autohide_box = self.switch(box, 'Hide the dock automatically', 'autohide', 'autohide',
+                                        'The dock appears when the pointer reaches the edge of the screen, except '
+                                        'over full-screen apps.')
+        # Dock.alert, behind both, does nothing for a dock that is always out
+        for check in (self.switch(box, 'Show the dock for alerts', 'alerts', 'alerts',
+                                  'When an app requests attention, a timer ends or an AI limit runs low.'),
+                      self.switch(box, 'Show the dock for notifications', 'alert_notices', 'alerts',
+                                  'For apps with notification banners on in Windows Settings.')):
+            check.setEnabled(bool(cfg['autohide']))
+            self.autohide_box.toggled.connect(check.setEnabled)
+        box.addWidget(note('On multiple displays, the dock follows the taskbar settings in Windows Settings.'))
+        layout.addWidget(box_frame)
+
+    def time_page(self, layout: QVBoxLayout) -> None:
         cfg = self.cfg
-        box_frame, box = section('Clock')
+        box_frame, box = section('Time')
+        time_rows = _Rows()
+        time_rows.addRow(label('Time format'), self.choice([(False, '12-hour'), (True, '24-hour')], cfg['clock24'],
+                                                           lambda v: self.set('clock24', v, 'clock')))
+        time_rows.addRow(label('Alarm volume'), self.alarm_slider())
+        box.addLayout(time_rows)
+        box.addWidget(note('The alarm of the Timer and Pomodoro widgets, relative to the speaker volume.'))
+        layout.addWidget(box_frame)
+
+        box_frame, box = section('Weather')
         rows = _Rows()
-        rows.addRow(label('Clock'), self.choice([(False, '12-hour'), (True, '24-hour')], cfg['clock24'],
-                                                lambda v: self.set('clock24', v, 'clock')))
+        rows.addRow(label('Location'), self.city_field())
         rows.addRow(label('Temperature'), self.choice([(False, 'Celsius'), (True, 'Fahrenheit')], cfg['fahrenheit'],
                                                       lambda v: self.set('fahrenheit', v, 'weather')))
         box.addLayout(rows)
-        layout.addWidget(box_frame)
-
-        box_frame, box = section('Weather location')
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        self.city = QLineEdit(cfg['city'])
-        self.city.setPlaceholderText('City')
-        self.city.returnPressed.connect(self.find_city)
-        row.addWidget(self.city, 1)
-        row.addWidget(_button('Set location', self.find_city))
-        box.addLayout(row)
-        self.city_note = note('Weather data from Open-Meteo.' if cfg['latitude'] is None else
-                              f'Location: {cfg["city"]}')
+        self.city_note = note('Weather data from Open-Meteo.')
         box.addWidget(self.city_note)
         layout.addWidget(box_frame)
+        _line_up(time_rows, rows)
 
     def about(self, layout: QVBoxLayout) -> None:
         box_frame, box = section('')
@@ -258,13 +262,8 @@ class SettingsWindow(QWidget):
         words = QVBoxLayout()
         words.setSpacing(16)
         words.addWidget(suitesettings.heading(f'Dockline {__version__}', 17))
-        words.addWidget(label('Right-click the dock to add widgets, move it or quit. Drag the dock by an empty '
-                              'spot to move it between the top and bottom of the screen.', SMALL, role='dim',
-                              wrap=True))
-        buttons = QHBoxLayout()
-        buttons.addWidget(_button('Quit Dockline', QApplication.instance().quit))
-        buttons.addStretch(1)
-        words.addLayout(buttons)
+        words.addWidget(label('Right-click the dock for its menu. Drag an empty part of the dock to move it between '
+                              'the top and bottom of the screen.', SMALL, role='dim', wrap=True))
         row.addLayout(words, 1)
         box.addLayout(row)
         layout.addWidget(box_frame)
@@ -285,13 +284,14 @@ class SettingsWindow(QWidget):
         box.addWidget(holder)
         return check
 
-    def alarm_slider(self, box: QVBoxLayout) -> None:
+    def alarm_slider(self) -> QWidget:
         """How loud the Timer and Pomodoro ring, with Play to hear it."""
         from PySide6.QtWidgets import QSlider
         from . import alarm
-        row = QHBoxLayout()
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(12)
-        row.addWidget(label('Alarm volume'))
         slider = QSlider(Qt.Horizontal)
         slider.setRange(0, 100)
         slider.setSingleStep(5)
@@ -300,7 +300,7 @@ class SettingsWindow(QWidget):
         slider.setCursor(Qt.PointingHandCursor)
         slider.setAccessibleName('Alarm volume')
         shown = label(f"{int(self.cfg['alarm_volume'])}%", role='dim')
-        shown.setMinimumWidth(44)
+        shown.setMinimumWidth(shown.fontMetrics().horizontalAdvance('100%') + 2)
 
         def moved(value):
             shown.setText(f'{value}%')
@@ -311,10 +311,22 @@ class SettingsWindow(QWidget):
         row.addWidget(slider, 1)
         row.addWidget(shown)
         row.addWidget(_button('Play', lambda: (alarm.set_volume(slider.value()), alarm.preview())))
-        box.addLayout(row)
-        box.addWidget(note('How loud the Timer and Pomodoro ring when their time is up, as a share of your '
-                           'speakers\' volume.'))
         self.alarm_volume = slider
+        return holder
+
+    def city_field(self) -> QWidget:
+        """The weather's city, kept once it is found (find_city)."""
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        self.city = QLineEdit(self.cfg['city'])
+        self.city.setPlaceholderText('City')
+        self.city.setAccessibleName('Location')
+        self.city.returnPressed.connect(self.find_city)
+        row.addWidget(self.city, 1)
+        row.addWidget(_button('Set location', self.find_city))
+        return holder
 
     def export_settings(self) -> None:
         from pathlib import Path
@@ -353,7 +365,7 @@ class SettingsWindow(QWidget):
             return
         self.cfg[key] = value
         self.dock.changed(what)
-        if key == 'look' and self.picker is not None:      # the widgets' previews, in the new style
+        if key in ('look', 'size') and self.picker is not None:  # previews use the dock's style and height
             self.picker.samples.clear()
             if self.page_index == self.WIDGETS_PAGE:
                 self.picker.refresh()
