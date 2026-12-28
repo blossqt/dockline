@@ -71,7 +71,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QAbstract
                                QComboBox, QSlider,
                                QDialog, QFrame, QGraphicsEffect, QLabel,
                                QGraphicsOpacityEffect, QLineEdit, QMainWindow, QMenuBar, QProgressBar, QProxyStyle,
-                               QPushButton, QStackedWidget, QStatusBar, QStyle, QToolBar, QToolButton, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QStackedWidget, QStatusBar, QStyle, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 __all__ = ['ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install', 'Colors', 'is_dark', 'mode_of', 'in_mode', 'FLOWER_READ', 'veil',
            'colors', 'ink', 'Words', 'words', 'draw_words', 'colors_at', 'font', 'serif', 'paint_shadow', 'card_style', 'primary_ink', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
@@ -3785,6 +3785,21 @@ SCROLL_MS = 150              # a wheel notch's scroll glides this long (the next
 _WHEEL_VALUES = (QSlider, QAbstractSpinBox, QComboBox)
 
 
+def _on_a_scrolled_page(control: QWidget) -> bool:
+    """Whether the wheel over this slider, number or drop-down is meant for the page under it: anywhere in
+    Settings (its own window, or a page of the launcher), or on any page with more than fits."""
+    parent = control
+    while parent is not None:
+        if parent.objectName() == 'settings':
+            return True
+        if isinstance(parent, QScrollArea) and parent.verticalScrollBar().maximum() > parent.verticalScrollBar().minimum():
+            return True
+        if parent.isWindow():
+            return False
+        parent = parent.parentWidget()
+    return False
+
+
 class _Wheels(QObject):
     """Every scroll area's mouse wheel, gliding: Qt jumps a notch's 60 px at once. The distance is
     Qt's own (lines a notch times the bar's step); only the getting there is animated. A touchpad's
@@ -3795,13 +3810,7 @@ class _Wheels(QObject):
         if event.type() != QEvent.Wheel:
             return False
         if isinstance(obj, _WHEEL_VALUES):
-            # Settings can also live inside a launcher's page stack.
-            parent = obj
-            while parent is not None and parent.objectName() != 'settings':
-                if parent.isWindow():
-                    return False
-                parent = parent.parentWidget()
-            if parent is None:
+            if not _on_a_scrolled_page(obj):
                 return False
             # Skip the control's wheelEvent even after a click gave it focus.
             # Qt passes an ignored wheel to the parent with its original deltas.
