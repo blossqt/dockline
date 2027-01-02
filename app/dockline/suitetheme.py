@@ -71,10 +71,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QAbstract
                                QComboBox, QSlider,
                                QDialog, QFrame, QGraphicsEffect, QLabel,
                                QGraphicsOpacityEffect, QLineEdit, QMainWindow, QMenuBar, QProgressBar, QProxyStyle,
-                               QPushButton, QScrollArea, QStackedWidget, QStatusBar, QStyle, QStyleOption, QStyleOptionButton, QStyleOptionToolButton,
+                               QPushButton, QScrollArea, QStackedWidget, QStatusBar, QStyle, QStyleOption, QStyleOptionButton, QStyleOptionComboBox,
+                               QStyleOptionSpinBox, QStyleOptionToolButton,
                                QToolBar, QToolButton, QVBoxLayout, QWidget)
 
-__all__ = ['ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install', 'Colors', 'is_dark', 'mode_of', 'in_mode', 'FLOWER_READ', 'veil',
+__all__ = ['KEYED', 'keyed_face', 'ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install', 'Colors', 'is_dark', 'mode_of', 'in_mode', 'FLOWER_READ', 'veil',
            'colors', 'ink', 'Words', 'words', 'draw_words', 'forget_words', 'colors_at', 'font', 'serif', 'paint_shadow', 'card_style', 'primary_ink', 'panel_css', 'panel_fill', 'GLASS_RADIUS',
            'glass_on', 'frost', 'paint_glass', 'css', 'fade_in', 'LOOKS', 'look',
            'glass_clear', 'CLEAR_DEFAULT', 'CLEAR_FORMER_MOST',
@@ -86,6 +87,7 @@ __all__ = ['ACCENT', 'ACCENT_HOVER', 'ON_ACCENT', 'ROSE', 'SuiteStyle', 'install
 ACCENT = '#ffd1dc'         # the suite's blossom pink: buttons, ticks, highlights
 ACCENT_HOVER = '#ffe0e8'
 ON_ACCENT = '#a61e4d'      # text and ticks drawn on ACCENT, which is too pale for white
+KEYED_ACCENT = '#f9a8c1'   # ACCENT under a control the keyboard is on (see KEYED)
 ROSE = '#c2255c'           # the mark on the icons: the pink as text or a line on white
 # The suite's scale (2026-11-01): every window takes its text sizes, gaps and timings from these,
 # so the apps feel like one. Text in points; title and page are Geist Serif (serif()).
@@ -244,6 +246,10 @@ def _beside(flags: int, across: float, down: float) -> tuple[float, float]:
             down / 2 if flags & _HALFWAY else 0)
 
 
+_COMBO, _SPIN = QStyle.CC_ComboBox, QStyle.CC_SpinBox
+_COMBO_SIZE, _SPIN_SIZE = QStyle.CT_ComboBox, QStyle.CT_SpinBox
+
+
 class SuiteStyle(QProxyStyle):
     """Windows' own style, with check boxes drawn in the suite's pink (as switches where asked).
 
@@ -256,6 +262,8 @@ class SuiteStyle(QProxyStyle):
 
     SIZE = 18
     SWITCH = (34, 20)
+    FIELD_INSET = 8
+    FIELD = 32          # a box to choose from or step in is at least this high, near a text field's
 
     def pixelMetric(self, metric, option=None, widget=None):
         # Asked hundreds of times a frame (a list's header and rows), so the two it answers itself
@@ -304,6 +312,9 @@ class SuiteStyle(QProxyStyle):
     def drawPrimitive(self, element, option, painter, widget=None):
         if element == QStyle.PE_FrameFocusRect:     # no focus outlines, dotted or otherwise (the user's wish)
             return
+        if element == QStyle.PE_PanelLineEdit and widget is not None \
+                and isinstance(widget.parentWidget(), (QAbstractSpinBox, QComboBox)):
+            return                                      # _field has drawn the whole box
         if element != QStyle.PE_IndicatorCheckBox:
             super().drawPrimitive(element, option, painter, widget)
             return
@@ -319,14 +330,76 @@ class SuiteStyle(QProxyStyle):
             painter.setOpacity(0.45)
         with mode_of(widget):
             if _switches(widget):
-                self._pill_switch(option, painter, float(step))
+                self._pill_switch(option, painter, float(step), _keyed(widget))
             else:
-                self._box(option, painter, float(step), partly)
+                self._box(option, painter, float(step), partly, _keyed(widget))
         painter.restore()
 
-    def _pill_switch(self, option, painter, step):
+    def sizeFromContents(self, kind, option, size, widget=None):
+        size = super().sizeFromContents(kind, option, size, widget)
+        if kind is _COMBO_SIZE or kind is _SPIN_SIZE:
+            # Keep the full native text area when subControlRect moves its leading edge.
+            size.setWidth(size.width() + self.FIELD_INSET)
+            size.setHeight(max(size.height(), self.FIELD))
+        return size
+
+    def subControlRect(self, control, option, part, widget=None):
+        rect = super().subControlRect(control, option, part, widget)
+        if (control is _COMBO and part == QStyle.SC_ComboBoxEditField
+                or control is _SPIN and part == QStyle.SC_SpinBoxEditField):
+            rect.setLeft(max(rect.left(), option.rect.left() + self.FIELD_INSET))      # its words clear of the round corner
+        return rect
+
+    def drawComplexControl(self, control, option, painter, widget=None):
+        if control is _COMBO or control is _SPIN:
+            if widget is not None and isinstance(option, (QStyleOptionComboBox, QStyleOptionSpinBox)) and option.frame:
+                painter.save()
+                painter.setRenderHint(QPainter.Antialiasing)
+                with mode_of(widget):
+                    self._field(control, option, painter, widget)
+                painter.restore()
+                return
+        super().drawComplexControl(control, option, painter, widget)
+
+    def _field(self, control, option, painter, widget):
+        """A box to choose from or to step a number in, as the suite's text fields are: a rounded soft
+        fill with a hairline, and chevrons of one weight. Its words are the control's own."""
+        c = colors()
+        state = option.state
+        if not state & QStyle.State_Enabled:
+            painter.setOpacity(0.5)
+        hover = state & QStyle.State_MouseOver and state & QStyle.State_Enabled
+        typing = state & QStyle.State_HasFocus and (control is _SPIN or option.editable)
+        keyed = _keyed(widget) and not typing
+        painter.setPen(QPen(c.edge if typing else c.dim if hover else c.border, 1))
+        painter.setBrush(QColor(keyed_face()) if keyed else c.chip)
+        painter.drawRoundedRect(QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        painter.setBrush(Qt.NoBrush)
+        if control is _COMBO:
+            self._chevron(painter, self.subControlRect(control, option, QStyle.SC_ComboBoxArrow, widget), 4, 1, c.dim)
+        elif option.buttonSymbols != QAbstractSpinBox.NoButtons:
+            for part, able, way in ((QStyle.SC_SpinBoxUp, QAbstractSpinBox.StepUpEnabled, -1),
+                                    (QStyle.SC_SpinBoxDown, QAbstractSpinBox.StepDownEnabled, 1)):
+                painter.save()
+                if not option.stepEnabled & able:
+                    painter.setOpacity(painter.opacity() * 0.4)
+                pressed = option.activeSubControls & part and state & QStyle.State_Sunken
+                self._chevron(painter, self.subControlRect(control, option, part, widget), 3, way,
+                              c.text if pressed else c.dim)
+                painter.restore()
+
+    @staticmethod
+    def _chevron(painter, room, reach, way, color):
+        middle = QRectF(room).center()
+        rise = reach / 2 * way
+        painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawPolyline([QPointF(middle.x() - reach, middle.y() - rise), QPointF(middle.x(), middle.y() + rise),
+                              QPointF(middle.x() + reach, middle.y() - rise)])
+
+    def _pill_switch(self, option, painter, step, keyed=False):
         """A switch in the frosted look (21st.dev's HeroUI switch): a soft track that turns pink,
-        and a wide white knob that slides across it - wider still while it is held down."""
+        and a wide white knob that slides across it - wider still while it is held down.
+        Reached with the keyboard (keyed), its fill deepens: no outline."""
         c = colors()
         state = option.state
         width, height = self.SWITCH
@@ -336,13 +409,14 @@ class SuiteStyle(QProxyStyle):
         on = min(1.0, max(0.0, step))
         hover = state & QStyle.State_MouseOver and state & QStyle.State_Enabled
         painter.setPen(QPen(c.edge, 1) if hover else Qt.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 34) if is_dark() else QColor(0, 0, 0, 22))
+        painter.setBrush(QColor(255, 255, 255, 80 if keyed else 34) if is_dark() else
+                         QColor(0, 0, 0, 62 if keyed else 22))
         painter.drawRoundedRect(track, bend, bend)
         if on > 0:
             base = painter.opacity()
             painter.setOpacity(base * on)
             painter.setPen(QPen(c.edge, 1))
-            painter.setBrush(QColor(ACCENT))
+            painter.setBrush(QColor(KEYED_ACCENT if keyed else ACCENT))
             painter.drawRoundedRect(track, bend, bend)
             painter.setOpacity(base)
         size = track.height() - 4
@@ -355,7 +429,7 @@ class SuiteStyle(QProxyStyle):
         painter.setBrush(QColor(255, 255, 255))
         painter.drawRoundedRect(knob, size / 2, size / 2)
 
-    def _box(self, option, painter, step, partly):
+    def _box(self, option, painter, step, partly, keyed=False):
         c = colors()
         state = option.state
         base = painter.opacity()
@@ -364,7 +438,7 @@ class SuiteStyle(QProxyStyle):
         box.moveCenter(QRectF(option.rect).center())
         hover = state & QStyle.State_MouseOver and state & QStyle.State_Enabled
         painter.setPen(QPen(c.edge if hover or step > 0.5 else c.dim, 1))
-        painter.setBrush(c.chip)
+        painter.setBrush(QColor(keyed_face()) if keyed else c.chip)
         painter.drawRoundedRect(box, side * 0.22, side * 0.22)
         if step <= 0:
             return
@@ -373,7 +447,7 @@ class SuiteStyle(QProxyStyle):
         inner = QRectF(0, 0, side * grow, side * grow)
         inner.moveCenter(box.center())
         painter.setPen(QPen(c.edge, 1) if grow >= 1 else Qt.NoPen)
-        painter.setBrush(QColor(ACCENT))
+        painter.setBrush(QColor(KEYED_ACCENT if keyed else ACCENT))
         painter.setOpacity(base * min(1.0, step * 2))
         painter.drawRoundedRect(inner, inner.width() * 0.22, inner.width() * 0.22)
         painter.setOpacity(base)
@@ -389,6 +463,42 @@ class SuiteStyle(QProxyStyle):
             tick.lineTo(x + side * 0.75, y + side * 0.33)
             drawn = (step - 0.35) / 0.65
             painter.drawPath(tick if drawn >= 1 else _part_of(tick, drawn))
+
+
+KEYED = 'keyed'      # a control's property while the keyboard is on it, reached with Tab: its fill
+                     # shows where the keyboard is, as there are no focus outlines (the user's wish)
+
+
+def _keyed(widget) -> bool:
+    return widget is not None and bool(widget.property(KEYED))
+
+
+def keyed_face() -> str:
+    """The fill of a button, box or field the keyboard is on."""
+    return '#64364d' if is_dark() else '#f6c9d8'
+
+
+def _focus_moved(old, new) -> None:
+    """The keyboard went from one control to another. Only what Tab or an arrow key reached is
+    marked: a click shows for itself what it was on."""
+    if old is not None and _keyed(old):
+        _mark_keyed(old, False)
+    if (new is not None and QApplication.mouseButtons() == Qt.NoButton
+            and new.window().testAttribute(Qt.WA_KeyboardFocusChange)):
+        _mark_keyed(new, True)
+
+
+def _mark_keyed(widget, on: bool) -> None:
+    try:
+        widget.setProperty(KEYED, on)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+        if isinstance(widget, QAbstractItemView):
+            widget.viewport().update()
+    except RuntimeError:            # deleted by Qt meanwhile
+        pass
+
 
 SWITCH = '_suite_switch'        # a check box's property: drawn as a switch (a setting's on/off)
 
@@ -423,6 +533,7 @@ def install(app) -> None:
     global _style, _watch, _wall_watch
     _style = SuiteStyle()
     app.setStyle(_style)
+    app.focusChanged.connect(_focus_moved)
     # One family for every widget (2026-11-02): Windows gives buttons, boxes and menus its own
     # Segoe UI, beside the Segoe UI Variable of font() - two fonts side by side. At its own size.
     app.setFont(font(app.font().pointSizeF() if app.font().pointSizeF() > 0 else 9))
@@ -1553,7 +1664,7 @@ def paint_glass(painter, rect, radius: float = GLASS_RADIUS, fill: QColor | None
 
 def primary_ink() -> str:
     """Foreground for icons and labels on the primary button fill."""
-    return '#701836' if is_dark() else '#ffffff'
+    return '#701836'
 
 
 def card_style() -> str:
@@ -1566,10 +1677,10 @@ def card_style() -> str:
     face = '#413943' if dark else '#f1edf1'
     hover = '#55434f' if dark else '#f9dfe8'
     down = '#64364d' if dark else '#f6c9d8'
-    focus = ACCENT if dark else ROSE
-    action, label = (ACCENT if dark else ROSE), primary_ink()
-    action_hover = '#ffe5eb' if dark else '#aa194d'
-    action_down = '#f7b1c6' if dark else '#901341'
+    keyed = keyed_face()
+    action, label = ACCENT, primary_ink()
+    action_hover = '#ffe5eb'
+    action_down = '#f7b1c6'
     controls = f"""
         QLineEdit {{
             color: {text}; placeholder-text-color: {dim}; background: {chip}; border: 1px solid {border};
@@ -1596,8 +1707,10 @@ def card_style() -> str:
                        border-radius: 10px; padding: 0px 8px 2px 8px; }}
         QToolButton:hover {{ color: {text}; background: {hover}; }}
         QToolButton:pressed {{ background: {down}; }}
-        QPushButton:focus, QToolButton:focus {{ border-color: {focus}; }}
-        QPushButton[role="primary"]:focus {{ border-color: {text}; }}
+        QPushButton[keyed="true"], QToolButton[keyed="true"] {{ background: {keyed}; }}
+        QPushButton[keyed="true"]:checked {{ background: {KEYED_ACCENT}; }}
+        QPushButton[role="primary"][keyed="true"] {{ background: {action_down}; }}
+        QRadioButton[keyed="true"] {{ background: {keyed}; border-radius: 6px; }}
     """
     return f"""
         QLabel {{ color: {text}; background: transparent; }}
